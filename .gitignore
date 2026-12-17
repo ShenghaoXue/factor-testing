@@ -221,3 +221,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Keep source data, local backtest reports, and desktop metadata private.
+/real_data/
+/outputs/
+*.pkl
+*.pickle
+.DS_Store
