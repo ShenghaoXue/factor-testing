@@ -121,7 +121,25 @@ def main(argv: list[str] | None = None) -> None:
     )
     selection.add_argument("--all", action="store_true", help="Test the full manifest family")
     selection.add_argument("--demo", action="store_true", help="Use synthetic data only")
-    parser.add_argument("--horizon", type=int, default=10, help="Forward return length in sessions")
+    parser.add_argument(
+        "--horizon",
+        type=int,
+        choices=(1, 5, 10, 20),
+        action="append",
+        help="Forward sessions, repeat for a joint comparison (default 10)",
+    )
+    parser.add_argument("--primary-horizon", type=int, choices=(1, 5, 10, 20))
+    parser.add_argument("--lag", type=int, default=1, help="Execution lag in trading sessions")
+    parser.add_argument(
+        "--timing", choices=("period_end", "next_period_start"), default="next_period_start"
+    )
+    choices = ("daily", "weekly", "bi-weekly", "monthly")
+    parser.add_argument("--ic-frequency", choices=choices, default="daily")
+    parser.add_argument("--fmb-frequency", choices=(*choices, "match_ic"), default="match_ic")
+    parser.add_argument("--groups", type=int, default=5)
+    parser.add_argument("--tie-method", choices=("preserve", "ordinal"), default="preserve")
+    parser.add_argument("--buy-cost-bps", type=float, default=0)
+    parser.add_argument("--sell-cost-bps", type=float, default=0)
     parser.add_argument(
         "--nw-lags", type=int, default=None, help="Override the automatic HAC lag count"
     )
@@ -131,7 +149,7 @@ def main(argv: list[str] | None = None) -> None:
         "--summary-only", action="store_true", help="Omit detailed time series and holdings"
     )
     parser.add_argument(
-        "--plot", action="store_true", help="Save a chart of the direct or first selected factor"
+        "--plot", action="store_true", help="Export per-case charts and a primary overview"
     )
     args = parser.parse_args(argv)
     if args.demo:
@@ -144,13 +162,28 @@ def main(argv: list[str] | None = None) -> None:
         label = "all_factors" if args.all else "custom" if args.factor else "momentum_5day"
     output = args.output or PROJECT / "outputs" / label
     config = BacktestConfig(
-        horizon=args.horizon, nw_lags=args.nw_lags, alpha=args.alpha, constant_signal="rank"
+        horizons=tuple(args.horizon or [10]),
+        primary_horizon=args.primary_horizon,
+        nw_lags=args.nw_lags,
+        alpha=args.alpha,
+        execution_lag=args.lag,
+        rebalance_timing=args.timing,
+        n_groups=args.groups,
+        ic_sampling_frequency=args.ic_frequency,
+        fmb_sampling_frequency=args.fmb_frequency,
+        buy_cost_bps=args.buy_cost_bps,
+        sell_cost_bps=args.sell_cost_bps,
+        tie_method=args.tie_method,
+        retain_audit=not args.summary_only,
     )
     result = run_backtest(prices, factors, config=config)
-    export_results(result, output, asset_names=names or None, summary_only=args.summary_only)
-    manifest.to_csv(output / "factor_manifest.csv")
     if args.plot:
         os.environ.setdefault("MPLCONFIGDIR", str(PROJECT / "outputs" / ".matplotlib"))
+    export_results(
+        result, output, asset_names=names or None, summary_only=args.summary_only, png=args.plot
+    )
+    manifest.to_csv(output / "factor_manifest.csv")
+    if args.plot:
         name = DIRECT if DIRECT in factors else next(iter(factors))
         title = "Five-day momentum across SW1 industries" if name == DIRECT else None
         figure = plot_factor(result, name, title=title)

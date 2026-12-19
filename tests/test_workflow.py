@@ -1,4 +1,3 @@
-import json
 from pathlib import Path
 
 import numpy as np
@@ -25,43 +24,56 @@ def test_bhy_families_start_from_hac_and_do_not_include_controls(data):
     prices, factors = data
     controls = {"size": np.log(prices)}
     cfg = BacktestConfig(alpha=0.1, nw_lags=4)
-    result = run_backtest(prices, factors, controls=controls, config=cfg)
+    result = run_backtest(
+        prices, factors, controls=controls, config=cfg, primary_models=["controlled"]
+    )
     for frame in (
         result.rank_ic_summary,
-        result.fama_macbeth_summary,
-        result.portfolio_summary.xs("Q1-Q5", level="portfolio_leg"),
+        result.fama_macbeth_summary.xs("controlled", level="model"),
+        result.portfolio_summary.xs(("gross", "Q1-Q5"), level=("basis", "portfolio_leg")),
     ):
         reject, adjusted, *_ = multipletests(frame.nw_pvalue, alpha=0.1, method="fdr_by")
         assert frame.nw_lags.eq(4).all()
         assert frame.family_size.eq(3).all()
         np.testing.assert_allclose(frame.bhy_pvalue, adjusted)
         np.testing.assert_array_equal(frame.bhy_reject, reject)
-    for name, regression in result.regressions.items():
+    for name, models in result.regressions.items():
+        regression = models["controlled"]
         assert list(regression.summary.index) == ["intercept", name, "size"]
-        assert regression.summary.loc[name, "mean"] == result.fama_macbeth_summary.loc[name, "mean"]
+        assert (
+            regression.summary.loc[name, "mean"]
+            == result.fama_macbeth_summary.loc[(name, "raw", 10, "controlled"), "mean"]
+        )
 
 
 def test_exported_tables_can_be_joined_by_name_and_date(data, tmp_path):
     prices, factors = data
     result = run_backtest(prices, factors, controls={"control": np.log(prices)})
-    export_results(result, tmp_path)
-    assert json.loads((tmp_path / "config.json").read_text())["horizon"] == 10
-    daily = pd.read_csv(tmp_path / "regressions.csv", parse_dates=["date"])
-    assert "control_control" in daily
-    assert not daily.duplicated(["factor_name", "date"]).any()
-    slopes = daily.groupby("factor_name", sort=False).slope.mean()
-    np.testing.assert_allclose(slopes, result.fama_macbeth_summary["mean"], atol=1e-14)
-    holdings = pd.read_csv(tmp_path / "holdings.csv")
-    assert holdings.signal_date.lt(holdings.rebalance_date).all()
-    weights = holdings.groupby(["factor_name", "group", "rebalance_date"]).weight.sum()
-    np.testing.assert_allclose(weights, 1)
-    for table in ("daily_returns", "nav", "rebalances"):
-        assert set(pd.read_csv(tmp_path / f"{table}.csv").factor_name) == set(factors)
+    export_results(result, tmp_path, png=False)
+    for name in factors:
+        folder = tmp_path / "factors" / name / "raw" / "horizon_10"
+        daily = pd.read_csv(folder / "regression_results.csv", parse_dates=["date"])
+        assert "control" in daily.term.values
+        assert not daily.duplicated(["factor_name", "model", "term", "date"]).any()
+        slope = daily.loc[
+            (daily.term == name) & (daily.model == "controlled"), "coefficient"
+        ].mean()
+        np.testing.assert_allclose(
+            slope,
+            result.fama_macbeth_summary.loc[(name, "raw", 10, "controlled"), "mean"],
+            atol=1e-14,
+        )
+        holdings = pd.read_csv(folder / "holdings.csv")
+        assert holdings.signal_date.lt(holdings.rebalance_date).all()
+        weights = holdings.groupby(["factor_name", "group", "date"]).weight.sum()
+        np.testing.assert_allclose(weights, 1)
+        for table in ("daily_returns", "nav", "schedule"):
+            assert set(pd.read_csv(folder / f"{table}.csv").factor_name) == {name}
 
 
 def test_demo_command_creates_summaries_and_plot(tmp_path):
     main(["--demo", "--summary-only", "--plot", "--output", str(tmp_path)])
-    assert pd.read_csv(tmp_path / "rank_ic_summary.csv").family_size.eq(3).all()
+    assert pd.read_csv(tmp_path / "summary" / "rank_ic_summary.csv").family_size.eq(3).all()
     assert (tmp_path / "report.png").read_bytes().startswith(b"\x89PNG")
     assert not (tmp_path / "nav.csv").exists()
 
@@ -71,19 +83,22 @@ def test_unusable_factor_is_visible_in_the_planned_family(data):
     factors["empty"] = prices * np.nan
     result = run_backtest(prices, factors)
     assert result.rank_ic_summary.family_size.eq(4).all()
-    assert result.fama_macbeth_summary.loc["empty", "n_obs"] == 0
-    assert not result.fama_macbeth_summary.loc["empty", "bhy_reject"]
-    assert pd.isna(result.portfolio_summary.loc[("empty", "Q1"), "bhy_pvalue"])
+    assert result.fama_macbeth_summary.loc[("empty", "raw", 10, "standalone"), "n_obs"] == 0
+    assert not result.fama_macbeth_summary.loc[("empty", "raw", 10, "standalone"), "bhy_reject"]
+    assert pd.isna(result.portfolio_summary.loc[("empty", "raw", 10, "gross", "Q1"), "bhy_pvalue"])
 
 
-def test_sparse_factor_uses_latest_prior_signal_without_filling_daily_tests(data):
+def test_sparse_factor_is_never_silently_forward_filled(data):
     prices, factors = data
     sparse = next(iter(factors.values())).iloc[::7]
     result = run_backtest(prices, sparse)
     assert result.rank_ic.dropna().index.isin(sparse.index).all()
     p = result.portfolios["factor"]
     for date, row in p.rebalances.query("status == 'invested'").iterrows():
-        assert row.signal_date == sparse.index[sparse.index < date].max()
+        assert row.signal_date == prices.index[prices.index.get_loc(date) - 1]
+        assert row.signal_date in sparse.index
+    missing = ~p.rebalances.signal_date.isin(sparse.index)
+    assert missing.any() and p.rebalances.n_eligible[missing].eq(0).all()
 
 
 def test_malformed_panels_and_schedule_are_rejected(data):
@@ -99,7 +114,7 @@ def test_malformed_panels_and_schedule_are_rejected(data):
     with pytest.raises(ValueError, match="no dates or assets"):
         run_backtest(prices, prices.rename(columns=lambda s: f"x_{s}"))
     with pytest.raises(ValueError, match="trading sessions"):
-        run_backtest(prices, factors, rebalance_dates=["1999-01-01"])
+        run_backtest(prices, factors, config=BacktestConfig(ic_sampling_frequency=["1999-01-01"]))
     with pytest.raises(ValueError, match="distinct"):
         run_backtest(prices, factors, controls=factors)
     with pytest.raises(ValueError, match="at least one"):
@@ -141,8 +156,10 @@ def test_example_selects_five_day_panels_and_respects_the_common_endpoint(data, 
 
     output = tmp_path / "results"
     main(["--source", str(tmp_path), "--output", str(output)])
-    assert pd.read_csv(output / "rank_ic_summary.csv").factor_name.tolist() == ["x5"]
-    assert set(pd.read_csv(output / "holdings.csv").asset_name) == set("abcdef")
+    assert pd.read_csv(output / "summary" / "rank_ic_summary.csv").factor_name.tolist() == ["x5"]
+    assert set(
+        pd.read_csv(output / "factors" / "x5" / "raw" / "horizon_10" / "holdings.csv").asset_name
+    ) == set("abcdef")
     close, panels, _, _ = load_momentum_project(tmp_path, all_factors=True)
     assert len(close) == len(prices) - 10
     assert all(x.index.equals(close.index) for x in panels.values())

@@ -1,13 +1,117 @@
-"""CSV exports and an optional Matplotlib report for a completed run."""
+"""Export a completed experiment without running the diagnostics again."""
+
+from __future__ import annotations
 
 import json
-from collections.abc import Mapping
-from dataclasses import asdict
+import re
+import unicodedata
+from collections.abc import Iterator, Mapping
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pandas as pd
 
-from .backtest import BacktestResult
+if TYPE_CHECKING:
+    from .backtest import BacktestResult, FactorResult
+
+_SUMMARIES = (
+    "rank_ic_summary",
+    "fama_macbeth_summary",
+    "portfolio_summary",
+    "robustness_summary",
+    "data_quality_summary",
+)
+
+
+def _factor_directories(result: BacktestResult) -> dict[str, str]:
+    """Keep portable names readable and disambiguate case and Unicode collisions."""
+    used = set()
+    directories = {}
+    for name, _, _ in result.cases:
+        if name in directories:
+            continue
+        slug = re.sub(r"[^\w.-]+", "_", unicodedata.normalize("NFC", name)).strip("._")
+        if not slug or re.fullmatch(r"(?i)(con|prn|aux|nul|com\d|lpt\d)(\..*)?", slug):
+            slug = "factor"
+        # Leave room for collision suffixes on filesystems with a 255-byte limit.
+        slug = slug.encode("utf-8")[:180].decode("utf-8", "ignore").rstrip(".")
+        directory = slug
+        i = 1
+        while directory.casefold() in used:
+            i += 1
+            directory = f"{slug}-{i}"
+        used.add(directory.casefold())
+        directories[name] = directory
+    return directories
+
+
+def _regression_tables(case: FactorResult) -> Iterator[tuple[str, pd.DataFrame]]:
+    """Long format keeps arbitrary factor and control names out of the CSV headers."""
+    estimates = []
+    terms = []
+    for model, fit in case.regressions.items():
+        for term, coefficients in fit.coefficients.items():
+            estimates.append(
+                fit.diagnostics.assign(model=model, term=term, coefficient=coefficients)
+                .rename_axis("date")
+                .reset_index()
+            )
+        terms.append(fit.summary.rename_axis("term").reset_index().assign(model=model))
+    if estimates:
+        yield "regression_results", pd.concat(estimates, ignore_index=True)
+        yield "regression_terms", pd.concat(terms, ignore_index=True)
+
+
+def _case_tables(case: FactorResult) -> Iterator[tuple[str, pd.DataFrame]]:
+    portfolio = case.portfolio
+    ic = pd.DataFrame(
+        {
+            "rank_ic": case.rank_ic,
+            "cumulative_ic": case.rank_ic.cumsum(),
+            "rolling_ic": case.rolling_ic,
+            "n_assets": case.samples["ic_n_assets"].reindex(case.rank_ic.index),
+        }
+    )
+    yield "rank_ic", ic.rename_axis("date").reset_index()
+    yield "samples", case.samples.rename_axis("date").reset_index()
+    yield "ic_comparison", case.comparison.reset_index()
+    yield "regression_comparison", case.regression_comparison.reset_index()
+    yield from _regression_tables(case)
+    yield "data_quality", case.quality.rename_axis("date").reset_index()
+    yield "exclusions", case.exclusions
+    planned = portfolio.rebalances.reindex(case.schedule)
+    yield "schedule", planned.rename_axis("rebalance_date").reset_index()
+    for filename, gross, net in (
+        ("daily_returns", portfolio.returns, portfolio.net_returns),
+        ("nav", portfolio.nav, portfolio.net_nav),
+    ):
+        yield (
+            filename,
+            pd.concat({"gross": gross, "net": net}, names=["basis", "date"]).reset_index(),
+        )
+    for filename in ("holdings", "orders", "fills", "turnover", "cash"):
+        yield filename, getattr(portfolio, filename)
+
+
+def _write_case(
+    directory: Path, key: tuple[str, str, int], case: FactorResult, asset_names: Mapping | None
+) -> None:
+    for filename, table in _case_tables(case):
+        # Avoid copying large position histories or modifying the in-memory result.
+        frame = table.copy(deep=False)
+        identifiers = zip(("factor_name", "version", "horizon"), key, strict=True)
+        for i, (column, value) in enumerate(identifiers):
+            frame.insert(i, column, value)
+        if asset_names is not None and "asset" in frame:
+            frame["asset_name"] = frame["asset"].map(asset_names)
+        frame.to_csv(directory / f"{filename}.csv", index=False)
+
+
+def _save_plots(directory: Path, figures: Iterator) -> None:
+    for filename, figure in figures:
+        directory.mkdir(parents=True, exist_ok=True)
+        figure.savefig(directory / f"{filename}.png", dpi=144)
+        figure.clear()
 
 
 def export_results(
@@ -16,161 +120,70 @@ def export_results(
     *,
     asset_names: Mapping | None = None,
     summary_only: bool = False,
+    csv: bool = True,
+    png: bool = True,
 ) -> None:
-    """Write summaries plus auditable daily results under one output directory."""
-    output = Path(directory)
-    output.mkdir(parents=True, exist_ok=True)
-    (output / "config.json").write_text(
-        json.dumps(asdict(result.config), indent=2) + "\n", encoding="utf-8"
+    """Write config, experiment summaries and a directory per factor, version and horizon.
+
+    Set png=False to use the CSV exporter without Matplotlib. Set csv=False for
+    images and run metadata alone. Summary-only mode skips the entire factors tree.
+    Use a separate experiment directory for each run to preserve prior outputs.
+    """
+    if not csv and (summary_only or not png):
+        raise ValueError("Choose CSV output or enable PNGs with summary_only=False")
+    if png and not summary_only:
+        from .plots import case_plots, comparison_plots
+
+    root = Path(directory)
+    directories = _factor_directories(result)
+    metadata = {
+        **result.metadata,
+        "factor_directories": directories,
+        "exports": {"summary_only": summary_only, "csv": csv, "png": png and not summary_only},
+    }
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "config.json").write_text(
+        json.dumps(metadata, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+        encoding="utf-8",
     )
-    result.rank_ic_summary.to_csv(output / "rank_ic_summary.csv")
-    result.fama_macbeth_summary.to_csv(output / "fama_macbeth_summary.csv")
-    result.portfolio_summary.to_csv(output / "portfolio_summary.csv")
-    terms = pd.concat(
-        {name: fit.summary for name, fit in result.regressions.items()},
-        names=["factor_name"],
-    )
-    terms.to_csv(output / "regression_terms.csv")
+    if csv:
+        summary = root / "summary"
+        summary.mkdir(exist_ok=True)
+        for filename in _SUMMARIES:
+            getattr(result, filename).to_csv(summary / f"{filename}.csv")
     if summary_only:
         return
 
-    result.rank_ic.to_csv(output / "rank_ic.csv")
-    result.schedule.to_series().to_csv(output / "schedule.csv", index=False)
-    # Stream one candidate at a time so exporting a large manifest does not
-    # require another copy of every holding and daily regression in memory.
-    for i, (name, portfolio) in enumerate(result.portfolios.items()):
-        fit = result.regressions[name]
-        beta = fit.coefficients.copy()
-        beta.columns = ["intercept", "slope", *(f"control_{c}" for c in beta.columns[2:])]
-        holdings = portfolio.holdings.copy()
-        if asset_names is not None:
-            holdings["asset_name"] = holdings["asset"].map(asset_names)
-        tables = {
-            "regressions": beta.join(fit.diagnostics).reset_index(),
-            "holdings": holdings,
-            "rebalances": portfolio.rebalances.reset_index(),
-            "daily_returns": portfolio.returns.reset_index(),
-            "nav": portfolio.nav.reset_index(),
-        }
-        for filename, table in tables.items():
-            table.insert(0, "factor_name", name)
-            table.to_csv(
-                output / f"{filename}.csv", index=False, mode="w" if i == 0 else "a", header=i == 0
-            )
+    for key, case in result.cases.items():
+        name, version, horizon = key
+        target = root / "factors" / directories[name] / version / f"horizon_{horizon:02d}"
+        if csv:
+            target.mkdir(parents=True, exist_ok=True)
+            _write_case(target, key, case, asset_names)
+        if png:
+            _save_plots(target, case_plots(result, key))
+    if png:
+        for name, folder in directories.items():
+            _save_plots(root / "factors" / folder / "comparison", comparison_plots(result, name))
 
 
-def plot_factor(result: BacktestResult, name: str, *, title: str | None = None):
-    """Build a one-page figure for one factor. Matplotlib is only needed here."""
-    from matplotlib.dates import AutoDateLocator, ConciseDateFormatter
-    from matplotlib.figure import Figure
-    from matplotlib.ticker import PercentFormatter
+def plot_factor(
+    result: BacktestResult,
+    name: str,
+    *,
+    version: str | None = None,
+    horizon: int | None = None,
+    title: str | None = None,
+):
+    """Return a standalone overview figure suitable for display in Jupyter."""
+    from .plots import overview
 
-    portfolio = result.portfolios[name]
-    nav = portfolio.nav
-    if nav.empty:
-        raise ValueError(f"No invested periods to plot for {name}")
-    ic = result.rank_ic_summary.loc[name]
-    slope = result.fama_macbeth_summary.loc[name]
-    metrics = result.portfolio_summary.loc[name]
-    q1 = metrics.loc["Q1"]
-    base = metrics.loc["Baseline", "annualized_return"]
-    groups = [f"Q{i + 1}" for i in range(result.config.n_groups)]
-    navy, teal, muted, orange = "#162F46", "#00796F", "#51697B", "#C35A21"
-    fig = Figure(figsize=(13, 9), facecolor="white")
-    heading = title or name.replace("_", " ")
-    fig.text(0.07, 0.94, heading, fontsize=min(19, 1150 / len(heading)), color=navy, weight="bold")
-    family_size = int(ic["family_size"])
-    family = "1 candidate" if family_size == 1 else f"{family_size} candidates"
-    fig.text(
-        0.07,
-        0.907,
-        f"Portfolio from {nav.index[0]:%d %b %Y} to {nav.index[-1]:%d %b %Y}     /     "
-        f"{result.config.horizon}-session forward returns     /     "
-        f"{family} per BHY family",
-        color=muted,
-        fontsize=10,
-    )
-
-    def inference_note(row):
-        p = row.bhy_pvalue
-        if pd.isna(p):
-            return "Test unavailable"
-        adjusted = "< 0.001" if p < 0.001 else f"{p:.3f}"
-        return f"NW t {row.nw_t:.2f}   ·   BHY p {adjusted}"
-
-    entries = [
-        (
-            "Mean Rank IC",
-            f"{ic['mean']:.4f}" if ic.n_obs else "—",
-            inference_note(ic),
-        ),
-        (
-            "Fama–MacBeth slope",
-            f"{slope['mean'] * 1e4:.2f} bp" if slope.n_obs else "—",
-            inference_note(slope),
-        ),
-        ("Q1 annualized return", f"{q1.annualized_return:.2%}", f"Baseline {base:.2%}"),
-        ("Q1 maximum drawdown", f"{q1.max_drawdown:.2%}", f"Sharpe ratio {q1.sharpe:.2f}"),
-    ]
-    for x, (label, value, note) in zip((0.07, 0.295, 0.535, 0.76), entries, strict=True):
-        fig.text(x, 0.855, label, color=muted, fontsize=10)
-        fig.text(x, 0.812, value, color=navy, fontsize=19, weight="bold")
-        fig.text(x, 0.781, note, color=muted, fontsize=10)
-
-    def axis(bounds, heading, *, dated=True):
-        ax = fig.add_axes(bounds)
-        ax.set_title(heading, loc="left", pad=13, fontsize=12, weight="bold", color=navy)
-        ax.spines[:].set_visible(False)
-        ax.tick_params(colors=muted, labelsize=9, length=0, pad=7)
-        ax.grid(axis="y", color="#E1E9EB", lw=0.8)
-        ax.set_axisbelow(True)
-        if dated:
-            locator = AutoDateLocator(minticks=4, maxticks=8)
-            ax.xaxis.set_major_locator(locator)
-            ax.xaxis.set_major_formatter(ConciseDateFormatter(locator))
-            ax.margins(x=0)
-        return ax
-
-    wealth = axis([0.07, 0.443, 0.88, 0.247], "Growth of one unit of capital")
-    for leg, color in zip(("Q1", "Baseline", "Q1-Baseline"), (teal, navy, orange), strict=True):
-        wealth.plot(nav.index, nav[leg], label=leg, color=color, lw=1.4)
-    wealth.legend(
-        loc="lower right",
-        bbox_to_anchor=(1, 1.02),
-        ncol=3,
-        frameon=False,
-        labelcolor=navy,
-        borderaxespad=0,
-    )
-    cumulative = axis([0.07, 0.115, 0.4, 0.21], "Cumulative Rank IC")
-    series = result.rank_ic[name].dropna().cumsum()
-    cumulative.axhline(0, color=muted, lw=0.8)
-    if series.empty:
-        cumulative.text(
-            0.5,
-            0.5,
-            "No valid Rank IC observations",
-            ha="center",
-            color=muted,
-            transform=cumulative.transAxes,
-        )
-        cumulative.set_axis_off()
-    else:
-        cumulative.plot(series.index, series, color=teal, lw=1.6)
-    bars = axis([0.565, 0.115, 0.385, 0.21], "Annualized return by group", dated=False)
-    bars.bar(
-        groups,
-        metrics.loc[groups, "annualized_return"],
-        width=0.65,
-        color=[teal] + ["#92ABBA"] * (len(groups) - 1),
-    )
-    bars.yaxis.set_major_formatter(PercentFormatter(xmax=1, decimals=1))
-    bars.axhline(0, color=muted, lw=0.8)
-    fig.text(
-        0.07,
-        0.035,
-        "Returns exclude trading costs. Q1-Baseline compounds daily return differences.",
-        color=muted,
-        fontsize=9,
-    )
-    return fig
+    cfg = result.config
+    if version is None:
+        version = cfg.versions[0]
+    if horizon is None:
+        horizon = cfg.horizon
+    key = (name, version, horizon)
+    if key not in result.cases:
+        raise KeyError(f"No results for {key}")
+    return overview(result, key, title)

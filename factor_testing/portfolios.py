@@ -1,49 +1,63 @@
-"""Close-to-close equal-weight portfolios, holdings, and performance metrics."""
+"""Calendar rebalancing, buy-and-hold portfolios, holdings, and performance metrics."""
 
 from dataclasses import dataclass
-from functools import lru_cache
+from itertools import pairwise
 
 import numpy as np
 import pandas as pd
 
 from .config import BacktestConfig
 from .inference import newey_west
+from .ledger import FILL_COLUMNS, HOLDING_COLUMNS, ORDER_COLUMNS, Account, Journal
 from .panels import check_integer, dates
 
 
 def get_rebalance_dates(
     trading_dates, frequency: str = "bi-weekly", when: str = "first"
 ) -> pd.DatetimeIndex:
-    """Pick a session per period. Week blocks start on the first week's Monday."""
+    """Pick calendar boundaries on a complete trading calendar before clipping.
+
+    Each two-week block begins on a Monday, anchored to the first observed
+    week. Interior boundaries are determined by observed trading sessions.
+    At the right edge use the last weekday as evidence of a complete period.
+    """
     sessions = dates(trading_dates).sort_values()
-    if when not in ("first", "last"):
-        raise ValueError("when must be 'first' or 'last'")
-    if frequency == "daily":
+    boundary = {"period_end": "last", "next_period_start": "first"}.get(when, when)
+    if boundary not in ("first", "last"):
+        raise ValueError("Choose period_end (last) or next_period_start (first)")
+    if frequency == "daily" or sessions.empty:
         return sessions
+    # A trailing partial calendar period cannot supply an end-of-period trade.
+    extended = sessions.append(pd.DatetimeIndex([sessions[-1] + pd.offsets.BDay()]))
     if frequency == "monthly":
-        groups = sessions.to_period("M")
+        groups = extended.to_period("M")
     elif frequency in ("weekly", "bi-weekly"):
-        if sessions.empty:
-            return sessions
         monday = sessions[0] - pd.Timedelta(days=sessions[0].weekday())
-        groups = (sessions - monday).days // (7 if frequency == "weekly" else 14)
+        groups = (extended - monday).days // (7 if frequency == "weekly" else 14)
     else:
         raise ValueError("Unsupported rebalance frequency")
-    return sessions[~groups.duplicated(keep=when)]
-
-
-@lru_cache(maxsize=128)
-def _group_numbers(n_assets: int, n_groups: int) -> np.ndarray:
-    """Reuse the notebook's qcut boundaries for equally sized cross-sections."""
-    return pd.qcut(np.arange(1, n_assets + 1), q=n_groups, labels=False)
+    return sessions[~groups.duplicated(keep=boundary)[:-1]]
 
 
 @dataclass
 class PortfolioResult:
+    """Daily gross and net performance and close-level execution records.
+
+    Holdings are snapshots after target changes and delayed fills, plus a
+    terminal mark. Between snapshots share quantities remain unchanged.
+    retain_audit=False omits holdings, orders and fills for bulk analysis.
+    """
+
     returns: pd.DataFrame
     nav: pd.DataFrame
+    net_returns: pd.DataFrame
+    net_nav: pd.DataFrame
     holdings: pd.DataFrame
     rebalances: pd.DataFrame
+    orders: pd.DataFrame
+    fills: pd.DataFrame
+    turnover: pd.DataFrame
+    cash: pd.DataFrame
 
 
 def calculate_nav(returns: pd.DataFrame | pd.Series) -> pd.DataFrame | pd.Series:
@@ -82,105 +96,164 @@ def risk_metrics(
     )
 
 
+def _groups(row, eligible, config):
+    """Bin descending ranks, keeping ties together at their average position."""
+    n = len(eligible)
+    count = config.n_groups
+    if n < max(config.min_assets, count):
+        return "insufficient_assets", [eligible[:0]] * count
+    ordered = eligible[np.argsort(-row[eligible], kind="stable")]
+    values = row[ordered]
+    if values[0] == values[-1]:
+        return "constant_signal", [eligible[:0]] * count
+
+    ranks = np.arange(n, dtype=float)
+    if config.tie_method == "preserve" and np.any(values[:-1] == values[1:]):
+        edges = np.r_[0, np.flatnonzero(np.diff(values)) + 1, n]
+        ranks = np.repeat((edges[:-1] + edges[1:] - 1) / 2, np.diff(edges))
+    # Integer-scaled boundaries reproduce right-closed quantiles without
+    # dropping groups or splitting a tie at a quantile boundary.
+    bins = np.searchsorted(np.arange(1, count) * (n - 1), ranks * count)
+    groups = [ordered[bins == i] for i in range(count)]
+    status = "empty_group" if any(len(x) == 0 for x in groups) else "invested"
+    return status, groups
+
+
+def _daily_results(accounts, index, launch, config, benchmark_prices):
+    """Report actual marked returns before and after expenses and record turnover."""
+    active = index[launch:]
+    gross, net = {}, {}
+    turnover, cash = [], []
+    for account in accounts:
+        nav = account.nav[launch:]
+        bought = account.bought[launch:]
+        sold = account.sold[launch:]
+        fees = bought * account.buy_rate + sold * account.sell_rate
+        previous = np.r_[1.0, nav][:-1]
+        pre_trade = nav + fees
+        gross[account.group] = pre_trade / previous - 1
+        net[account.group] = nav / previous - 1
+        turnover.append(
+            pd.DataFrame(
+                {
+                    "date": active,
+                    "group": account.group,
+                    "buy_notional": bought,
+                    "sell_notional": sold,
+                    "pre_trade_nav": pre_trade,
+                    "turnover": (bought + sold) / (2 * pre_trade),
+                    "costs": fees,
+                    "launch": np.arange(len(nav)) == 0,
+                    "deferred": account.deferred[launch:],
+                }
+            )
+        )
+        cash.append(
+            pd.DataFrame(
+                {
+                    "date": active,
+                    "group": account.group,
+                    "cash": account.balance[launch:],
+                    "reserved_cash": account.reserved[launch:],
+                    "nav": nav,
+                    "stale_count": account.stale[launch:],
+                    "pending_count": account.pending[launch:],
+                }
+            )
+        )
+    if config.benchmark == "external":
+        if benchmark_prices is None:
+            raise ValueError("Supply benchmark_prices for the external benchmark")
+        benchmark = benchmark_prices.reindex(active)
+        if not (np.isfinite(benchmark) & (benchmark > 0)).all():
+            raise ValueError(
+                "The external benchmark must have a positive close on each active date"
+            )
+        gross["Baseline"] = net["Baseline"] = benchmark.pct_change(fill_method=None).fillna(0)
+    for result in (gross, net):
+        result["Q1-Baseline"] = result["Q1"] - result["Baseline"]
+    bottom = accounts[config.n_groups - 1]
+    # A short leg sells when the comparable long book buys and vice versa.
+    # Deduct the reversed fees instead of crediting long-book trading costs.
+    short_fees = (
+        bottom.bought[launch:] * bottom.sell_rate + bottom.sold[launch:] * bottom.buy_rate
+    ) / np.r_[1.0, bottom.nav[launch:]][:-1]
+    spread = f"Q1-{bottom.group}"
+    gross[spread] = gross["Q1"] - gross[bottom.group]
+    net[spread] = net["Q1"] - gross[bottom.group] - short_fees
+    # Opening fees are a cash flow at launch. The first price return starts
+    # one session later. Avoid manufacturing a zero gross observation.
+    gross = pd.DataFrame(gross, index=active).iloc[1:]
+    net = pd.DataFrame(net, index=active)
+    if not net.empty:
+        # Each leg has its own launch expenses. In particular a sell-only
+        # tariff affects the short leg, but opening a long position is free.
+        net.iloc[0] = net.iloc[0].mask(net.iloc[0].abs() < 1e-14)
+        if net.iloc[0].isna().all():
+            net = net.iloc[1:]
+    return gross, net, pd.concat(turnover, ignore_index=True), pd.concat(cash, ignore_index=True)
+
+
 def simulate_portfolios(
     close: pd.DataFrame,
     scores: pd.DataFrame,
     schedule: pd.DatetimeIndex,
     config: BacktestConfig,
+    *,
+    benchmark_prices: pd.Series | None = None,
 ) -> PortfolioResult:
-    """Simulate validated panels. Only prices known at the trade enter selection."""
-    assets = close.columns.intersection(scores.columns, sort=False)
-    prices = close[assets].to_numpy()
-    signals = scores[assets].to_numpy()
-    daily = np.full_like(prices, np.nan)
-    daily[1:] = prices[1:] / prices[:-1] - 1
-    trade_rows = close.index.get_indexer(schedule)
-    # Close t is the execution price. The new holdings first earn the t+1 return.
-    signal_rows = scores.index.searchsorted(schedule, side="left") - 1
-    quantiles = [f"Q{i + 1}" for i in range(config.n_groups)]
-    columns = [*quantiles, "Baseline"]
-    returns = np.full((len(close), len(columns)), np.nan)
-    holdings = []
+    """Choose targets before checking tradability, then simulate actual close fills."""
+    index = close.index
+    rows = index.get_indexer(schedule)
+    if np.any(rows < 0) or np.any(np.diff(rows) <= 0):
+        raise ValueError("Rebalances must be unique, increasing observed trading sessions")
+    signals = scores.reindex(index=index, columns=close.columns).to_numpy(dtype=float)
+    assets = close.columns.to_numpy()
+    # Last-observed marks value holdings only. A missing quote always blocks
+    # trades and never removes an asset from a target based on future data.
+    marks = close.ffill().fillna(0).to_numpy(dtype=float)
+    quoted = np.isfinite(close.to_numpy(dtype=float))
+    labels = [f"Q{i + 1}" for i in range(config.n_groups)]
+    if config.benchmark != "external":
+        labels.append("Baseline")
+    journal = Journal()
+    # Reuse date objects in the fill, order and position records.
+    sessions = index.tolist()
+    accounts = [
+        Account(label, config, journal, sessions, assets, marks, quoted) for label in labels
+    ]
+    launch = len(index)
     history = []
-    started = False
-    for i, start in enumerate(trade_rows):
-        end = trade_rows[i + 1] if i + 1 < len(schedule) else len(close) - 1
-        if end == start:
-            continue
-        signal = signal_rows[i]
-        signal_date = scores.index[signal] if signal >= 0 else pd.NaT
-        trade_date, end_date = schedule[i], close.index[end]
-        universe = np.flatnonzero(np.isfinite(prices[start]))
+    for start, stop in pairwise(np.append(rows, len(index))):
+        signal = start - config.execution_lag
         row = signals[signal] if signal >= 0 else np.full(len(assets), np.nan)
-        eligible = universe[np.isfinite(row[universe])]
-        status = "invested"
+        eligible = np.flatnonzero(np.isfinite(row))
+        status, targets = _groups(row, eligible, config)
         if signal < 0:
             status = "no_prior_signal"
-        elif len(eligible) < max(config.min_assets, config.n_groups):
-            status = "insufficient_assets"
-        elif np.ptp(row[eligible]) == 0:
-            status = "constant_ranked" if config.constant_signal == "rank" else "constant_signal"
-        history.append((trade_date, signal_date, end_date, len(eligible), status))
-        invest = status in ("invested", "constant_ranked")
-        if not started and not invest:
-            continue
-        started = True
+        if config.benchmark == "eligible":
+            targets.append(eligible)
+        elif config.benchmark == "universe":
+            targets.append(np.arange(len(assets)))
+        history.append(
+            (
+                index[start],
+                index[signal] if signal >= 0 else pd.NaT,
+                index[min(stop, len(index) - 1)],
+                len(eligible),
+                status,
+                stop == len(index),
+                *(len(group) for group in targets),
+            )
+        )
+        if launch == len(index):
+            if status not in ("invested", "empty_group"):
+                continue
+            launch = start
+        for account, members in zip(accounts, targets, strict=True):
+            account.rebalance(start, stop, signal, row, members)
 
-        window = slice(start + 1, end + 1)
-        # Never screen on future availability or silently reweight a missing name.
-        if not len(universe):
-            raise ValueError(f"No benchmark prices at the {trade_date.date()} close")
-        benchmark = daily[window, universe]
-        missing = ~np.isfinite(benchmark)
-        if missing.any():
-            day, col = np.argwhere(missing)[0]
-            asset = assets[universe[col]]
-            date = close.index[start + 1 + day]
-            raise ValueError(f"Missing holding-period return for {asset} on {date.date()}")
-        returns[window, -1] = benchmark.mean(axis=1)
-        if not invest:
-            # Stay in zero-return cash for an unusable signal after launch.
-            returns[window, :-1] = 0
-            continue
-
-        direction = -1 if config.higher_is_better else 1
-        order = np.argsort(direction * row[eligible], kind="stable")
-        ordered = eligible[order]
-        groups = _group_numbers(len(ordered), config.n_groups)
-        for j, label in enumerate(quantiles):
-            members = ordered[groups == j]
-            returns[window, j] = daily[window, members].mean(axis=1)
-            for position, member in enumerate(members, 1):
-                holdings.append(
-                    (
-                        signal_date,
-                        trade_date,
-                        end_date,
-                        label,
-                        position,
-                        assets[member],
-                        row[member],
-                        1 / len(members),
-                    )
-                )
-
-    result = pd.DataFrame(returns, index=close.index, columns=columns).dropna(how="all")
-    result["Q1-Baseline"] = result["Q1"] - result["Baseline"]
-    result[f"Q1-Q{config.n_groups}"] = result["Q1"] - result[quantiles[-1]]
-    positions = pd.DataFrame(
-        holdings,
-        columns=[
-            "signal_date",
-            "rebalance_date",
-            "holding_end_inclusive",
-            "group",
-            "position",
-            "asset",
-            "factor_score",
-            "weight",
-        ],
-    )
-    log = pd.DataFrame(
+    rebalances = pd.DataFrame(
         history,
         columns=[
             "rebalance_date",
@@ -188,6 +261,20 @@ def simulate_portfolios(
             "holding_end_inclusive",
             "n_eligible",
             "status",
+            "partial_period",
+            *(f"n_{label}" for label in labels),
         ],
     ).set_index("rebalance_date")
-    return PortfolioResult(result, calculate_nav(result), positions, log)
+    gross, net, turnover, cash = _daily_results(accounts, index, launch, config, benchmark_prices)
+    return PortfolioResult(
+        returns=gross,
+        nav=calculate_nav(gross),
+        net_returns=net,
+        net_nav=calculate_nav(net.fillna(0.0)),
+        holdings=pd.DataFrame(journal.holdings, columns=HOLDING_COLUMNS),
+        rebalances=rebalances,
+        orders=pd.DataFrame(journal.orders, columns=ORDER_COLUMNS),
+        fills=pd.DataFrame(journal.fills, columns=FILL_COLUMNS),
+        turnover=turnover,
+        cash=cash,
+    )

@@ -51,11 +51,16 @@ def aligned(frame: pd.DataFrame, target: pd.DataFrame, name: str) -> pd.DataFram
     return x.reindex_like(target)
 
 
-def forward_returns(prices: pd.DataFrame, horizon: int = 10) -> pd.DataFrame:
-    """Return P[t + 1 + horizon] / P[t + 1] - 1, labeled by signal date t."""
+def forward_returns(
+    prices: pd.DataFrame, horizon: int = 10, *, execution_lag: int = 1
+) -> pd.DataFrame:
+    """Label signal t using two observed closes on the unfiltered trading calendar."""
     check_integer(horizon, "horizon")
+    check_integer(execution_lag, "execution_lag")
+    if horizon not in (1, 5, 10, 20):
+        raise ValueError("Supported horizons are 1, 5, 10 and 20 trading sessions")
     close = panel(prices, "prices", prices=True)
-    return close.shift(-1 - horizon).div(close.shift(-1)).sub(1)
+    return close.shift(-execution_lag - horizon).div(close.shift(-execution_lag)).sub(1)
 
 
 def calculate_rank_ic(
