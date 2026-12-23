@@ -29,7 +29,11 @@ def _sampling(value, name):
 
 @dataclass(frozen=True)
 class BacktestConfig:
-    """Use horizons for a batch, or horizon for the single-horizon shorthand."""
+    """Use horizons for a batch, or horizon for the single-horizon shorthand.
+
+    Select cleaning independently of versions. The raw version skips neutralization.
+    The neutralized version fits exposures after any enabled cleaning.
+    """
 
     horizon: int | None = None
     horizons: tuple[int, ...] = ()
@@ -47,12 +51,11 @@ class BacktestConfig:
     versions: tuple[str, ...] = ("raw",)
     cleaning: str = "none"
     winsorize_sigma: float | None = None
-    imputation: str = "none"
     standardize: bool = False
-    preprocessing_order: str = "clean_first"
     neutralize_industry: bool = True
     neutralize_size: bool = True
-    market_cap_imputation: str = "median"
+    aggregate_by_industry: bool = False
+    missing_policy: str = "warn"
     rebalance_timing: str = "next_period_start"
     n_groups: int = 5
     tie_method: str = "preserve"
@@ -99,13 +102,20 @@ class BacktestConfig:
         object.__setattr__(self, "versions", versions)
         if "neutralized" in versions and not (self.neutralize_size or self.neutralize_industry):
             raise ValueError("Request at least one neutralization exposure")
-        for field in ("n_groups", "min_assets", "annualization", "execution_lag", "rolling_window"):
-            check_integer(
-                getattr(self, field), field, 2 if field in ("n_groups", "min_assets") else 1
-            )
+        check_integer(self.n_groups, "n_groups")
+        if self.n_groups not in (5, 10):
+            raise ValueError("n_groups must be 5 or 10")
+        for field in ("min_assets", "annualization", "execution_lag", "rolling_window"):
+            check_integer(getattr(self, field), field, 2 if field == "min_assets" else 1)
         if self.nw_lags is not None:
             check_integer(self.nw_lags, "nw_lags", 0)
-        for field in ("standardize", "neutralize_industry", "neutralize_size", "retain_audit"):
+        for field in (
+            "standardize",
+            "neutralize_industry",
+            "neutralize_size",
+            "aggregate_by_industry",
+            "retain_audit",
+        ):
             if not isinstance(getattr(self, field), bool):
                 raise ValueError(f"{field} must be boolean")
         for field in ("buy_cost_bps", "sell_cost_bps", "alpha", "winsorize_sigma"):
@@ -127,10 +137,8 @@ class BacktestConfig:
             "ic_when": ("first", "last"),
             "fmb_when": ("first", "last"),
             "family_mode": ("individual", "batch", "by_horizon", "combined"),
-            "cleaning": ("none", "notebook", "custom"),
-            "imputation": ("none", "median", "mean"),
-            "market_cap_imputation": ("mean", "median"),
-            "preprocessing_order": ("clean_first", "neutralize_first"),
+            "cleaning": ("none", "standard", "custom"),
+            "missing_policy": ("warn", "exclude"),
             "rebalance_timing": ("period_end", "next_period_start"),
             "tie_method": ("preserve", "ordinal"),
             "benchmark": ("eligible", "universe", "external"),

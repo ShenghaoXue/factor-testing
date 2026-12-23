@@ -24,8 +24,8 @@ def dates(values) -> pd.DatetimeIndex:
     return result
 
 
-def panel(frame: pd.DataFrame, name: str, *, prices: bool = False) -> pd.DataFrame:
-    """Return an independent, chronological, floating-point panel."""
+def labeled_panel(frame: pd.DataFrame, name: str) -> pd.DataFrame:
+    """Validate the axes of a daily panel, including categorical industry data."""
     if not isinstance(frame, pd.DataFrame) or frame.empty:
         raise ValueError(f"{name} must be a nonempty date-by-asset DataFrame")
     if (
@@ -34,9 +34,18 @@ def panel(frame: pd.DataFrame, name: str, *, prices: bool = False) -> pd.DataFra
         or not frame.columns.is_unique
     ):
         raise ValueError(f"{name} must have unique, non-missing asset labels")
-    result = frame.astype(float)
+    result = frame.copy(deep=False)
     result.index = dates(frame.index)
-    result = result.sort_index()
+    return result.sort_index()
+
+
+def panel(frame: pd.DataFrame, name: str, *, prices: bool = False) -> pd.DataFrame:
+    """Return an independent, chronological, floating-point panel."""
+    result = labeled_panel(frame, name)
+    # A mixed object column can hold pd.NA, which cannot be cast to float directly.
+    if result.dtypes.eq(object).any():
+        result = result.where(result.notna(), np.nan)
+    result = result.astype(float)
     values = result.to_numpy()
     if np.isinf(values).any() or (prices and (values <= 0).any()):
         raise ValueError(f"{name} contains infinite values or nonpositive prices")

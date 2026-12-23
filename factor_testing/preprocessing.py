@@ -1,20 +1,20 @@
-"""Date-by-date cleaning, exposure residualization and coverage diagnostics."""
+"""Daily exposure checks, score cleaning, neutralization and weighted aggregation."""
 
-from dataclasses import dataclass
+import warnings
+from dataclasses import dataclass, replace
 
 import numpy as np
 import pandas as pd
 
 from .config import BacktestConfig
-from .panels import aligned, dates, panel
+from .panels import labeled_panel, panel
 
 
 @dataclass
 class PreparedFactor:
-    """The scores to test, a daily audit and a breakdown by industry.
+    """Final scores, daily diagnostics, exclusions and the input exposure mask.
 
-    eligible records the exposure screen independently of score availability.
-    Use scores.notna() for the final ranking universe.
+    When aggregating, eligible refers to constituents and scores to industries.
     """
 
     scores: pd.DataFrame
@@ -23,61 +23,15 @@ class PreparedFactor:
     eligible: pd.DataFrame
 
 
-_AUDIT_COLUMNS = [
-    "date",
-    "industry",
-    "n_assets",
-    "n_excluded",
-    "n_cap_imputed",
-    "n_invalid_cap",
-    "n_score_imputed",
-    "industry_mean",
-    "reason",
-]
-
-
-def _clean_row(values, config):
-    """Clean a writable row in place. Only finite values are eligible for scaling."""
-    if config.cleaning == "none":
-        return
-    valid = np.isfinite(values)
-    observed = values[valid]
-    if not observed.size:
-        return
-    if config.cleaning == "notebook":
-        sigma, impute, scale = 3, "median", True
-    else:
-        sigma, impute, scale = config.winsorize_sigma, config.imputation, config.standardize
-    median = np.median(observed)
-    if sigma is not None and observed.size > 1:
-        width = sigma * observed.std(ddof=1)
-        if width > 0:
-            values[valid] = observed.clip(median - width, median + width)
-    if impute != "none":
-        values[~valid] = median if impute == "median" else values[valid].mean()
-        valid[:] = True
-    if scale:
-        x = values[valid]
-        values[valid] = (x - x.mean()) / x.std(ddof=1) if np.ptp(x) else 0.0
-
-
 def clean_cross_section(
     scores: pd.DataFrame,
     *,
     winsorize_sigma: float | None = 3.0,
-    imputation: str = "median",
     standardize: bool = True,
 ) -> pd.DataFrame:
-    """Clean date-by-asset scores, using the notebook preset by default.
-
-    Set winsorize_sigma=None, imputation="none" or standardize=False to
-    disable individual transformations. Mean imputation uses clipped values.
-    """
+    """Clip around the daily median, then standardize observed scores only."""
     cfg = BacktestConfig(
-        cleaning="custom",
-        winsorize_sigma=winsorize_sigma,
-        imputation=imputation,
-        standardize=standardize,
+        cleaning="custom", winsorize_sigma=winsorize_sigma, standardize=standardize
     )
     return _clean_scores(panel(scores, "scores"), cfg)
 
@@ -85,65 +39,66 @@ def clean_cross_section(
 def _clean_scores(scores, config):
     if config.cleaning == "none":
         return scores.copy()
+    sigma, scale = config.winsorize_sigma, config.standardize
+    if config.cleaning == "standard":
+        sigma, scale = 3.0, True
     data = scores.to_numpy(copy=True)
     for row in data:
-        _clean_row(row, config)
+        valid = np.isfinite(row)
+        x = row[valid]
+        if not x.size:
+            continue
+        if sigma is not None and x.size > 1:
+            median = np.median(x)
+            width = sigma * x.std(ddof=1)
+            x = x.clip(median - width, median + width)
+        if scale:
+            x = (x - x.mean()) / x.std(ddof=1) if np.ptp(x) else 0.0
+        row[valid] = x
     return pd.DataFrame(data, index=scores.index, columns=scores.columns)
 
 
-def _quality(scores, result, eligible):
-    observed = scores.count(axis=1)
-    valid = result.count(axis=1)
-    n = scores.shape[1]
-    return pd.DataFrame(
-        {
-            "n_assets": n,
-            "n_observed": observed,
-            "n_eligible": eligible.sum(axis=1),
-            "n_valid": valid,
-            "coverage_before": observed / n,
-            "coverage_after": valid / n,
-            "n_score_imputed": (scores.isna() & result.notna()).sum(axis=1),
-            "n_excluded": (~eligible).sum(axis=1),
-            "n_cap_imputed": 0,
-            "n_invalid_cap": 0,
-            "status": np.select(
-                [valid == 0, result.max(axis=1) == result.min(axis=1)],
-                ["no_scores", "constant"],
-                default="ok",
-            ),
-            "log_cap_corr": np.nan,
-            "exposure_r_squared": np.nan,
-            "max_abs_industry_mean": np.nan,
-        },
-        index=scores.index,
-    )
+def _auxiliary(index, assets, config, industries, market_caps, industry_weights):
+    """Align and screen required fields once across all candidates and horizons."""
+    neutral = "neutralized" in config.versions
+    required = {}
+    if config.aggregate_by_industry or (neutral and config.neutralize_industry):
+        required["industries"] = industries
+    if neutral and config.neutralize_size:
+        required["market_caps"] = market_caps
+    if config.aggregate_by_industry:
+        required["industry_weights"] = industry_weights
 
+    absent = [name for name, frame in required.items() if frame is None]
+    if absent:
+        raise ValueError("Supply the required daily panels for " + ", ".join(absent))
 
-def _industry_panel(scores, industries):
-    if not isinstance(industries, pd.DataFrame) or industries.empty:
-        raise ValueError("Supply a date-by-asset industries panel for industry neutralization")
-    cols = industries.columns
-    if isinstance(cols, pd.MultiIndex) or cols.hasnans or not cols.is_unique:
-        raise ValueError("industries must have unique, non-missing asset labels")
-    labels = industries.copy()
-    labels.index = dates(labels.index)
-    if labels.index.intersection(scores.index).empty or cols.intersection(scores.columns).empty:
-        raise ValueError("industries has no dates or assets in common with scores")
-    return labels.reindex_like(scores).to_numpy(dtype=object)
+    data, problems = {}, {}
+    for name, frame in required.items():
+        parse = labeled_panel if name == "industries" else panel
+        data[name] = parse(frame, name).reindex(index=index, columns=assets)
+    if "industries" in data:
+        problems["missing_industry"] = data["industries"].isna()
+    if "market_caps" in data:
+        problems["missing_market_cap"] = data["market_caps"].isna()
+        problems["invalid_market_cap"] = data["market_caps"].le(0)
+    if "industry_weights" in data:
+        if data["industry_weights"].lt(0).to_numpy().any():
+            raise ValueError("industry_weights must be nonnegative")
+        problems["missing_industry_weight"] = data["industry_weights"].isna()
 
-
-def _cap_data(caps, groups, method):
-    """Return log cap, the imputation mask and nonpositive-input flags."""
-    invalid = caps <= 0
-    caps = np.where(invalid, np.nan, caps)
-    need = np.isnan(caps)
-    if need.any():
-        # A missing industry (code -1) cannot provide or receive an industry statistic.
-        by = np.where(groups < 0, np.nan, groups)
-        replacements = pd.Series(caps).groupby(by).transform(method).to_numpy()
-        caps[need] = replacements[need]
-    return np.log(caps), need & np.isfinite(caps), invalid
+    if config.missing_policy == "warn":
+        details = []
+        for reason, mask in problems.items():
+            missing = mask.to_numpy()
+            for i in np.flatnonzero(missing.any(axis=1)):
+                labels = ", ".join(map(str, assets[missing[i]]))
+                details.append(f"{reason} on {index[i].date()} [{labels}]")
+        if details:
+            message = "Missing or invalid required data. " + " | ".join(details)
+            warnings.warn(message, UserWarning, stacklevel=3)
+            raise ValueError(message)
+    return data, problems
 
 
 def _residual(y, groups, log_cap):
@@ -169,149 +124,164 @@ def _residual(y, groups, log_cap):
     return residual, "ok"
 
 
-def _fit_row(values, eligible, groups, log_cap, config):
-    """Apply configured transformations only to observations passing the exposure screen."""
-    result = np.full(len(values), np.nan)
-    y = values[eligible].copy()
-    if config.preprocessing_order == "clean_first":
-        _clean_row(y, config)
-    use = np.isfinite(y)
-    n = int(use.sum())
-    if n < config.min_assets:
-        return result, "insufficient_assets", n
-    fit_groups = groups[eligible][use] if config.neutralize_industry else np.zeros(n, dtype=int)
-    size = log_cap[eligible][use] if log_cap is not None else None
-    residual, status = _residual(y[use], fit_groups, size)
-    if residual is None:
-        return result, status, n
-    y[use] = residual
-    if config.preprocessing_order == "neutralize_first":
-        _clean_row(y, config)
-    result[eligible] = y
-    return result, "constant" if np.ptp(y[np.isfinite(y)]) == 0 else status, n
-
-
-def _exposure_stats(output, groups, log_cap, config):
-    """Re-fit on the final sample, including any post-fit cleaning or imputation."""
-    keep = np.isfinite(output)
-    y = output[keep]
-    corr = r2 = np.nan
-    if len(y) and np.ptp(y):
-        size = log_cap[keep] if log_cap is not None else None
-        if size is not None and np.ptp(size):
-            corr = np.corrcoef(size, y)[0, 1]
-        g = groups[keep] if config.neutralize_industry else np.zeros(len(y), dtype=int)
-        residual, _ = _residual(y, g, size)
-        if residual is not None:
-            r2 = max(0.0, 1 - (residual @ residual) / np.square(y - y.mean()).sum())
-    return corr, r2
-
-
-def _industry_audit(date, labels, groups, values, result, eligible, cap_imputed, invalid, config):
-    """Include excluded industries as well as retained ones for auditability."""
-    rows = []
-    max_mean = np.nan
-    missing = groups < 0
-    if missing.any():
-        groups = np.where(missing, len(labels), groups)
-        labels = [*labels, None]
-    valid = np.isfinite(result)
-    n_assets = np.bincount(groups)
-    n_excluded = np.bincount(groups[~eligible], minlength=len(labels))
-    n_valid = np.bincount(groups[valid], minlength=len(labels))
-    sums = np.bincount(groups[valid], weights=result[valid], minlength=len(labels))
-    n_score_fill = np.bincount(groups[valid & np.isnan(values)], minlength=len(labels))
-    n_cap_fill = np.bincount(groups[cap_imputed], minlength=len(labels))
-    n_invalid = np.bincount(groups[invalid], minlength=len(labels))
-    for i, label in enumerate(labels):
-        reason = ""
-        if label is None and config.neutralize_industry:
-            reason = "missing_industry"
-        elif n_excluded[i]:
-            reason = "no_valid_industry_cap"
-        mean = np.nan
-        if n_valid[i] and label is not None:
-            mean = sums[i] / n_valid[i]
-            max_mean = np.fmax(max_mean, abs(mean))
-        rows.append(
-            (
-                date,
-                label,
-                n_assets[i],
-                n_excluded[i],
-                n_cap_fill[i],
-                n_invalid[i],
-                n_score_fill[i],
-                mean,
-                reason,
-            )
-        )
-    return rows, max_mean
-
-
-def neutralize(
-    scores: pd.DataFrame,
-    config: BacktestConfig,
-    *,
-    industries: pd.DataFrame | None = None,
-    market_caps: pd.DataFrame | None = None,
-) -> PreparedFactor:
-    """Residualize per date against the selected exposures, with an audit trail.
-
-    Size-only fits can omit industry labels. Without labels, missing market caps
-    have no same-industry peers and are excluded.
-    """
-    if not (config.neutralize_industry or config.neutralize_size):
-        raise ValueError("Select at least one neutralization exposure")
-    scores = panel(scores, "scores")
-    sectors = None
-    if config.neutralize_industry or industries is not None:
-        sectors = _industry_panel(scores, industries)
-    caps = None
-    if config.neutralize_size:
-        if market_caps is None:
-            raise ValueError("Supply market_caps for size neutralization")
-        caps = aligned(market_caps, scores, "market_caps").to_numpy()
-    output = np.empty(scores.shape)
-    eligible = np.ones(scores.shape, dtype=bool)
+def _neutralize(scores, labels, caps, config):
+    """Project the cleaned scores on the requested exposures before aggregation."""
+    output = np.full(scores.shape, np.nan)
     records = []
-    audit = []
-    for i, (date, values) in enumerate(zip(scores.index, scores.to_numpy(), strict=True)):
-        if sectors is None:
-            groups, labels = np.full(len(values), -1), []
-        else:
-            groups, labels = pd.factorize(sectors[i], sort=False)
-        if config.neutralize_industry:
-            eligible[i] = groups >= 0
-        log_cap = None
-        imputed = invalid = np.zeros(len(values), dtype=bool)
-        if caps is not None:
-            log_cap, imputed, invalid = _cap_data(caps[i], groups, config.market_cap_imputation)
-            eligible[i] &= np.isfinite(log_cap)
-
-        output[i], status, n_fit = _fit_row(values, eligible[i], groups, log_cap, config)
-        corr, r2 = _exposure_stats(output[i], groups, log_cap, config)
-        rows, max_mean = _industry_audit(
-            date, labels, groups, values, output[i], eligible[i], imputed, invalid, config
+    for i, row in enumerate(scores.to_numpy()):
+        valid = np.isfinite(row)
+        n = int(valid.sum())
+        if n < config.min_assets:
+            records.append((n, "insufficient_assets"))
+            continue
+        groups = (
+            pd.factorize(labels[i, valid])[0] if config.neutralize_industry else np.zeros(n, int)
         )
-        records.append((imputed.sum(), invalid.sum(), status, n_fit, corr, r2, max_mean))
-        audit.extend(rows)
+        size = np.log(caps[i, valid]) if config.neutralize_size else None
+        residual, status = _residual(row[valid], groups, size)
+        if residual is not None:
+            output[i, valid] = residual
+        records.append((n, status))
+    return (
+        pd.DataFrame(output, index=scores.index, columns=scores.columns),
+        pd.DataFrame(records, index=scores.index, columns=["n_fit", "fit_status"]),
+    )
 
-    result = pd.DataFrame(output, index=scores.index, columns=scores.columns)
-    mask = pd.DataFrame(eligible, index=scores.index, columns=scores.columns)
-    quality = _quality(scores, result, mask)
-    columns = [
-        "n_cap_imputed",
-        "n_invalid_cap",
-        "status",
-        "n_fit",
-        "log_cap_corr",
-        "exposure_r_squared",
-        "max_abs_industry_mean",
-    ]
-    quality[columns] = pd.DataFrame(records, index=scores.index, columns=columns)
-    exclusions = pd.DataFrame(audit, columns=_AUDIT_COLUMNS)
-    return PreparedFactor(result, quality, exclusions, mask)
+
+def _exposure_stats(scores, labels, caps, config):
+    """Measure remaining exposure at the last stage with constituent-level scores."""
+    records = []
+    for i, row in enumerate(scores.to_numpy()):
+        valid = np.isfinite(row)
+        y = row[valid]
+        corr = r2 = max_mean = np.nan
+        groups = np.zeros(len(y), int)
+        if len(y) and config.neutralize_industry:
+            groups = pd.factorize(labels[i, valid])[0]
+            means = np.bincount(groups, weights=y) / np.bincount(groups)
+            max_mean = np.abs(means).max()
+        if len(y) and np.ptp(y):
+            size = np.log(caps[i, valid]) if config.neutralize_size else None
+            if size is not None and np.ptp(size):
+                corr = np.corrcoef(size, y)[0, 1]
+            residual, _ = _residual(y, groups, size)
+            if residual is not None:
+                r2 = max(0.0, 1 - (residual @ residual) / np.square(y - y.mean()).sum())
+        records.append((corr, r2, max_mean))
+    return pd.DataFrame(
+        records,
+        index=scores.index,
+        columns=["log_cap_corr", "exposure_r_squared", "max_abs_industry_mean"],
+    )
+
+
+def _aggregate(scores, labels, weights, *, industry_neutral):
+    """Take a weighted mean within each day's industry using surviving constituents."""
+    codes, names = pd.factorize(labels.ravel(), sort=False)
+    codes = codes.reshape(scores.shape)
+    result = np.full((len(scores), len(names)), np.nan)
+    for i, row in enumerate(scores.to_numpy()):
+        keep = np.isfinite(row)
+        groups = codes[i, keep]
+        w = weights[i, keep]
+        values = row[keep]
+        totals = np.bincount(groups, weights=w, minlength=len(names))
+        if industry_neutral:
+            # Residuals sum to zero within each industry. Subtracting its
+            # minimum weight from the numerator leaves the mean unchanged
+            # and makes equal-weight results exactly zero.
+            minimum = np.full(len(names), np.inf)
+            np.minimum.at(minimum, groups, w)
+            w = w - minimum[groups]
+        elif len(values) and np.ptp(values) == 0:
+            result[i, totals > 0] = values[0]
+            continue
+        sums = np.bincount(groups, weights=values * w, minlength=len(names))
+        np.divide(sums, totals, out=result[i], where=totals > 0)
+    return pd.DataFrame(result, index=scores.index, columns=pd.Index(names))
+
+
+def _prepare_version(raw, config, neutral, data, problems):
+    aggregate = config.aggregate_by_industry
+    need_labels = aggregate or (neutral and config.neutralize_industry)
+    need_caps = neutral and config.neutralize_size
+    labels = data["industries"].loc[:, raw.columns].to_numpy(object) if need_labels else None
+    caps = data["market_caps"].loc[:, raw.columns].to_numpy() if need_caps else None
+    eligible = pd.DataFrame(True, index=raw.index, columns=raw.columns)
+    quality = pd.DataFrame(index=raw.index)
+    quality["n_assets"] = raw.shape[1]
+    quality["n_observed"] = raw.count(axis=1)
+    excluded = []
+    for reason, mask in problems.items():
+        if (reason == "missing_industry" and not need_labels) or (
+            reason in ("missing_market_cap", "invalid_market_cap") and not need_caps
+        ):
+            continue
+        bad = mask.loc[:, raw.columns]
+        eligible &= ~bad
+        quality["n_" + reason] = bad.sum(axis=1)
+        ix, jx = np.nonzero(bad.to_numpy())
+        if len(ix):
+            excluded.append(
+                pd.DataFrame(
+                    {
+                        "date": raw.index[ix],
+                        "asset": raw.columns[jx],
+                        "industry": labels[ix, jx] if labels is not None else None,
+                        "reason": reason,
+                    }
+                )
+            )
+
+    # Clean the fit sample first. Clipping residuals could reintroduce
+    # exposure to industry or log size after the projection.
+    constituents = _clean_scores(raw.where(eligible), config)
+    if neutral:
+        constituents, fit = _neutralize(constituents, labels, caps, config)
+        quality["n_fit"] = fit.n_fit
+    result = constituents
+    if aggregate:
+        weights = data["industry_weights"].loc[:, raw.columns].to_numpy()
+        result = _aggregate(
+            constituents, labels, weights, industry_neutral=neutral and config.neutralize_industry
+        )
+    quality["n_eligible"] = eligible.sum(axis=1)
+    quality["n_excluded"] = (~eligible).sum(axis=1)
+    quality["n_output_assets"] = result.shape[1]
+    quality["n_valid"] = result.count(axis=1)
+    quality["coverage_before"] = quality.n_observed / raw.shape[1]
+    quality["coverage_after"] = quality.n_valid / result.shape[1]
+    quality["status"] = np.select(
+        [quality.n_valid.eq(0), result.max(axis=1).eq(result.min(axis=1))],
+        ["no_scores", "constant"],
+        default="ok",
+    )
+    if neutral:
+        quality["status"] = quality.status.where(fit.fit_status.eq("ok"), fit.fit_status)
+        stats = _exposure_stats(constituents, labels, caps, config)
+        quality = pd.concat([quality, stats], axis=1)
+    else:
+        quality[["log_cap_corr", "exposure_r_squared", "max_abs_industry_mean"]] = np.nan
+    exclusions = (
+        pd.concat(excluded, ignore_index=True)
+        if excluded
+        else pd.DataFrame(columns=["date", "asset", "industry", "reason"])
+    )
+    return PreparedFactor(result, quality, exclusions, eligible)
+
+
+def prepare_batch(factors, config, *, industries, market_caps, industry_weights):
+    """Prepare validated score panels on a common daily trading calendar."""
+    calendar = next(iter(factors.values())).index
+    assets = pd.Index([asset for x in factors.values() for asset in x.columns]).unique()
+    data, problems = _auxiliary(calendar, assets, config, industries, market_caps, industry_weights)
+    return {
+        name: {
+            version: _prepare_version(scores, config, version == "neutralized", data, problems)
+            for version in config.versions
+        }
+        for name, scores in factors.items()
+    }
 
 
 def prepare_factors(
@@ -320,22 +290,31 @@ def prepare_factors(
     *,
     industries: pd.DataFrame | None = None,
     market_caps: pd.DataFrame | None = None,
+    industry_weights: pd.DataFrame | None = None,
 ) -> dict[str, PreparedFactor]:
-    """Prepare the requested versions independently, preserving the input scores."""
-    prepared = {}
-    for version in config.versions:
-        if version == "neutralized":
-            prepared[version] = neutralize(
-                scores, config, industries=industries, market_caps=market_caps
-            )
-        else:
-            raw = panel(scores, "scores")
-            result = _clean_scores(raw, config)
-            eligible = pd.DataFrame(True, index=raw.index, columns=raw.columns)
-            prepared[version] = PreparedFactor(
-                result,
-                _quality(raw, result, eligible),
-                pd.DataFrame(columns=_AUDIT_COLUMNS),
-                eligible,
-            )
-    return prepared
+    """Screen exposures, clean scores, neutralize and aggregate in that fixed order."""
+    return prepare_batch(
+        {"factor": panel(scores, "scores")},
+        config,
+        industries=industries,
+        market_caps=market_caps,
+        industry_weights=industry_weights,
+    )["factor"]
+
+
+def neutralize(
+    scores: pd.DataFrame,
+    config: BacktestConfig,
+    *,
+    industries: pd.DataFrame | None = None,
+    market_caps: pd.DataFrame | None = None,
+    industry_weights: pd.DataFrame | None = None,
+) -> PreparedFactor:
+    """Prepare just the residualized version using the selected exposures."""
+    return prepare_factors(
+        scores,
+        replace(config, versions=("neutralized",)),
+        industries=industries,
+        market_caps=market_caps,
+        industry_weights=industry_weights,
+    )["neutralized"]

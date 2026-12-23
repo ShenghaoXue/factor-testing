@@ -254,7 +254,7 @@ def comparison_plots(result, name):
 
 
 def overview(result, key, title):
-    """One-page notebook overview of primary inference and net portfolios."""
+    """One-page overview of primary inference and net portfolios."""
     case = result.cases[key]
     n = result.config.n_groups
     ic = result.rank_ic_summary.loc[key]

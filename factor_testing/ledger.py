@@ -3,7 +3,6 @@
 from dataclasses import dataclass, field
 
 import numpy as np
-import pandas as pd
 
 from .config import BacktestConfig
 
@@ -13,14 +12,10 @@ ORDER_COLUMNS = ORDER_KEYS + [
     "filled_notional",
     "status",
     "execution_date",
-    "delay_sessions",
-    "cancel_date",
-    "reserved_cash",
-    "pending_shares",
 ]
 FILL_COLUMNS = ORDER_KEYS + [
     "execution_date",
-    "delay_sessions",
+    "price_date",
     "price",
     "shares",
     "notional",
@@ -40,7 +35,6 @@ HOLDING_COLUMNS = [
     "shares",
     "mark",
     "stale",
-    "reserved_cash",
 ]
 
 
@@ -76,20 +70,8 @@ def _equal_target(values, members, nav, buy_rate, sell_rate):
         goal = new_goal
 
 
-def _fund_purchases(remaining, cash):
-    """Prioritize the biggest deficits, leaving equal unfunded amounts where possible."""
-    total = remaining.sum()
-    if cash >= total:
-        return remaining + (cash - total) / len(remaining)
-    # Find a common cap for unpaid amounts. New positions of the same
-    # target size therefore split available cash equally, even if suspended.
-    descending = np.sort(remaining)[::-1]
-    caps = (descending.cumsum() - cash) / np.arange(1, len(remaining) + 1)
-    return np.maximum(remaining - caps.max(), 0)
-
-
 class Account:
-    """A unit of capital. Only fresh prices can execute pending instructions."""
+    """A unit of capital with one round of trades per scheduled execution."""
 
     def __init__(
         self, group, config: BacktestConfig, journal: Journal, dates, assets, marks, quoted
@@ -101,158 +83,79 @@ class Account:
         self.dates, self.assets = dates, assets
         self.marks, self.quoted = marks, quoted
         self.shares = np.zeros(len(assets))
-        self.cash = 1.0  # Includes all reservations.
+        self.cash = 1.0
         self.nav = np.zeros(len(dates))
         self.bought = np.zeros(len(dates))
         self.sold = np.zeros(len(dates))
         self.balance = np.zeros(len(dates))
-        self.reserved = np.zeros(len(dates))
-        self.pending = np.zeros(len(dates), dtype=np.int32)
         self.stale = np.zeros(len(dates), dtype=np.int32)
-        self.deferred = np.zeros(len(dates), dtype=bool)
+        self.previous_close_sales = np.zeros(len(dates), dtype=np.int32)
 
     def rebalance(self, start, stop, signal, scores, members):
-        """Execute one target and retry only unfinished orders until the next target.
-
-        This period covers closing *positions* in [start, stop). The opening
-        marks at the next rebalance still belong to this period's holdings.
-        """
-        values = self.shares * self.marks[start]
+        """Mark outgoing holdings, trade once, then hold fixed shares until the next close."""
+        # Optimistic liquidation: a missing quote often reflects a suspension
+        # that prevents immediate execution. We nevertheless sell at the last
+        # observed close. Only positions bought at a real quote can be sold.
+        marks = self.marks[start]
+        values = np.zeros_like(self.shares)
+        held = self.shares > 0
+        values[held] = self.shares[held] * marks[held]
         capital = self.cash + values.sum()
         target = np.zeros_like(values)
         if len(members):
             target[members] = _equal_target(values, members, capital, self.buy_rate, self.sell_rate)
         delta = target - values
         delta[np.abs(delta) <= target * 1e-13] = 0
-        # Sell instructions freeze quantities, buy instructions freeze budgets.
-        sales = np.divide(-delta, self.marks[start], out=np.zeros_like(values), where=delta < 0)
-        sales[target == 0] = self.shares[target == 0]
-        buyers = delta > 0
-        unfunded = delta[buyers] * (1 + self.buy_rate)
-        reserve = np.zeros_like(values)
-        if self.journal is not None:
-            keys = {}
-            filled = np.zeros_like(values)
-            filled_at = {}
-            for i in np.flatnonzero(delta):
-                keys[i] = (
-                    len(self.journal.orders) + len(keys) + 1,
-                    self.group,
-                    self.assets[i],
-                    "buy" if delta[i] > 0 else "sell",
-                    self.dates[signal],
+        self.sold[start] = -delta[delta < 0].sum()
+        self.bought[start] = delta[delta > 0].sum()
+        self.previous_close_sales[start] = np.count_nonzero((delta < 0) & ~self.quoted[start])
+
+        # All members have a current quote. The equal target already budgets
+        # both sides' costs. An empty group holds the net sale proceeds in cash.
+        self.shares.fill(0)
+        self.shares[members] = target[members] / marks[members]
+        self.cash = 0.0 if len(members) else capital - self.sold[start] * self.sell_rate
+        block = slice(start, stop)
+        self.nav[block] = self.marks[block, members] @ self.shares[members] + self.cash
+        self.balance[block] = self.cash
+        self.stale[block] = (~self.quoted[block, members]).sum(axis=1)
+
+        if self.journal is None:
+            return
+        for i in np.flatnonzero(delta):
+            buy = delta[i] > 0
+            rate = self.buy_rate if buy else self.sell_rate
+            key = (
+                len(self.journal.orders) + 1,
+                self.group,
+                self.assets[i],
+                "buy" if buy else "sell",
+                self.dates[signal],
+                self.dates[start],
+            )
+            amount = abs(delta[i])
+            price = marks[i]
+            quote = start if self.quoted[start, i] else np.flatnonzero(self.quoted[:start, i])[-1]
+            self.journal.orders.append((*key, amount, amount, "filled", self.dates[start]))
+            self.journal.fills.append(
+                (
+                    *key,
                     self.dates[start],
+                    self.dates[quote],
+                    price,
+                    amount / price,
+                    amount,
+                    rate * amount,
                 )
+            )
 
-        t = start
-        while t < stop:
-            quote = self.quoted[t]
-            # A suspended seller keeps its shares through the catch-up return.
-            selling = (sales > 0) & quote
-            proceeds = sales[selling] * self.marks[t, selling]
-            self.sold[t] = proceeds.sum()
-            self.shares[selling] -= sales[selling]
-            sales[selling] = 0
-            self.cash += self.sold[t] * (1 - self.sell_rate)
+        self._snapshot(start, start, stop, signal, scores, members)
+        if stop == len(self.dates) and start != stop - 1:
+            self._snapshot(stop - 1, start, stop, signal, scores, members)
 
-            available = max(self.cash - reserve.sum(), 0.0)
-            if available and len(unfunded):
-                funding = _fund_purchases(unfunded, available)
-                # Any discrepancy between expected and realized sale proceeds
-                # is absorbed by the funded amounts when the final sale fills.
-                if funding.sum() > 0:
-                    funding *= available / funding.sum()
-                else:
-                    funding[:] = available / len(funding)
-                reserve[buyers] += funding
-                # Keep the original buyer list for later proceeds even
-                # if a previous deferred sale realized more than expected.
-                unfunded = np.maximum(0, unfunded - funding)
-
-            buying = (reserve > 0) & quote
-            buys = reserve[buying] / (1 + self.buy_rate)
-            self.bought[t] = buys.sum()
-            self.shares[buying] += buys / self.marks[t, buying]
-            reserve[buying] = 0
-            if len(unfunded):
-                # All received cash is now either invested or reserved.
-                self.cash = reserve.sum()
-            self.deferred[t] = t > start
-            if self.journal is not None:
-                for mask, amounts, rate in (
-                    (selling, proceeds, self.sell_rate),
-                    (buying, buys, self.buy_rate),
-                ):
-                    for i, amount in zip(np.flatnonzero(mask), amounts, strict=True):
-                        price = self.marks[t, i]
-                        self.journal.fills.append(
-                            (
-                                *keys[i],
-                                self.dates[t],
-                                t - start,
-                                price,
-                                amount / price,
-                                amount,
-                                rate * amount,
-                            )
-                        )
-                        filled[i] += amount
-                        filled_at[i] = t
-
-            # Between trades the number of shares is fixed. Mark all those
-            # closes in one pass. Reservations remain part of the cash balance.
-            waiting = (reserve > 0) | (sales > 0)
-            pending = waiting | buyers if sales.any() else waiting
-            end = stop
-            if waiting.any():
-                resumes = self.quoted[t + 1 : stop, waiting].any(axis=1)
-                if resumes.any():
-                    end = t + 1 + resumes.argmax()
-            block = slice(t, end)
-            held = self.shares > 0
-            self.nav[block] = self.marks[block, held] @ self.shares[held] + self.cash
-            self.balance[block] = self.cash
-            self.reserved[block] = reserve.sum()
-            self.pending[block] = pending.sum()
-            self.stale[block] = (~self.quoted[block, held]).sum(axis=1)
-            if self.journal is not None:
-                self._snapshot(t, start, stop, signal, scores, members, reserve)
-                if end == len(self.dates) and t != end - 1:
-                    self._snapshot(end - 1, start, stop, signal, scores, members, reserve)
-            t = end
-
-        # Expire unfinished instructions before the next close, even if a
-        # suspended security happens to resume on the rebalance date itself.
-        if self.journal is not None:
-            for i, key in keys.items():
-                last = filled_at.get(i)
-                cancel = pending[i] and stop < len(self.dates)
-                if cancel:
-                    status = "cancelled"
-                elif pending[i]:
-                    status = "pending"
-                else:
-                    status = "filled" if last is not None else "unfunded"
-                self.journal.orders.append(
-                    (
-                        *key,
-                        abs(delta[i]),
-                        filled[i],
-                        status,
-                        self.dates[last] if last is not None else pd.NaT,
-                        last - start if last is not None else None,
-                        self.dates[stop] if cancel else pd.NaT,
-                        reserve[i],
-                        sales[i],
-                    )
-                )
-
-    def _snapshot(self, t, start, stop, signal, scores, members, reserve):
-        """Record target and effective holdings after fills, and a terminal mark."""
-        ranks = {i: j for j, i in enumerate(members, 1)}
-        old = self.shares > 0
-        old[members] = False
-        for i in np.concatenate([members, np.flatnonzero(old)]):
+    def _snapshot(self, t, start, stop, signal, scores, members):
+        """Record the current holdings at execution and at the terminal mark."""
+        for rank, i in enumerate(members, 1):
             self.journal.holdings.append(
                 (
                     self.dates[t],
@@ -260,14 +163,13 @@ class Account:
                     self.dates[start],
                     self.dates[min(stop, len(self.dates) - 1)],
                     self.group,
-                    ranks.get(i),
+                    rank,
                     self.assets[i],
                     scores[i],
-                    1 / len(members) if i in ranks else 0.0,
+                    1 / len(members),
                     self.marks[t, i] * self.shares[i] / self.nav[t],
                     self.shares[i],
-                    self.marks[t, i] if self.marks[t, i] else np.nan,
+                    self.marks[t, i],
                     not self.quoted[t, i],
-                    reserve[i],
                 )
             )

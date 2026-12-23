@@ -175,7 +175,7 @@ def plot_factor(
     horizon: int | None = None,
     title: str | None = None,
 ):
-    """Return a standalone overview figure suitable for display in Jupyter."""
+    """Return a standalone overview figure for display or export."""
     from .plots import overview
 
     cfg = result.config

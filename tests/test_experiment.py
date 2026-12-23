@@ -25,6 +25,33 @@ def market():
     return prices, {"value": sample(), "momentum": sample()}, industries, np.exp(sample())
 
 
+@pytest.mark.parametrize("cleaning", ["none", "standard"])
+@pytest.mark.parametrize("version", ["raw", "neutralized"])
+def test_cleaning_and_neutralization_are_independently_optional(market, cleaning, version):
+    prices, factors, industries, caps = market
+    scores = factors["value"].head(8).copy()
+    scores.iloc[0, 0] = 1000
+    scores.iloc[1, 1] = np.nan
+    cfg = BacktestConfig(horizon=1, versions=(version,), cleaning=cleaning)
+    exposures = {"industries": industries, "market_caps": caps} if version == "neutralized" else {}
+    run = run_backtest(prices.head(8), scores, config=cfg, **exposures)
+    assert list(run.cases) == [("factor", version, 1)]
+    actual = run.case("factor").scores
+    pd.testing.assert_frame_equal(actual.isna(), scores.isna(), check_names=False)
+
+    expected = scores.iloc[0]
+    if cleaning == "standard":
+        radius = 3 * expected.std()
+        expected = expected.clip(expected.median() - radius, expected.median() + radius)
+        expected = (expected - expected.mean()) / expected.std()
+    if version == "neutralized":
+        design = np.column_stack(
+            [pd.get_dummies(industries.iloc[0], dtype=float), np.log(caps.iloc[0])]
+        )
+        expected = expected - design @ np.linalg.lstsq(design, expected, rcond=None)[0]
+    np.testing.assert_allclose(actual.iloc[0], expected, atol=1e-12)
+
+
 def test_schedules_fixed_labels_nonoverlapping_and_common(market):
     prices, factors, *_ = market
     trading = prices.index
@@ -114,7 +141,8 @@ def test_all_models_with_matched_raw_and_dependent_adjustment(market, tmp_path):
     cfg = BacktestConfig(
         horizons=(1, 10),
         versions=("raw", "neutralized"),
-        cleaning="notebook",
+        cleaning="standard",
+        missing_policy="exclude",
         ic_sampling_frequency=2,
     )
     r = run_backtest(
@@ -181,6 +209,7 @@ def test_explicit_and_individual_hypotheses(market):
         {"buy_cost_bps": -1},
         {"sell_cost_bps": np.inf},
         {"benchmark": "unknown"},
+        {"cleaning": "unknown"},
         {"rebalance_timing": "first"},
         {"versions": ("raw", "raw")},
         {"rolling_window": 0},
@@ -229,3 +258,173 @@ def test_matched_versions_share_dates_when_one_fit_is_degenerate(market):
     )
     assert raw.comparison.loc["matched", "n_obs"] == cleaned.comparison.loc["matched", "n_obs"]
     assert raw.comparison.loc["full", "n_obs"] > raw.comparison.loc["matched", "n_obs"]
+
+
+def test_partial_asset_mismatch_stops_before_cleaning(market):
+    prices, factors, *_ = market
+    factors["momentum"] = factors["momentum"].rename(columns={"a": "unknown_stock"})
+    factors["value"] = factors["value"].rename(columns={"b": "unknown_value"})
+    with pytest.raises(ValueError, match="missing from prices") as exc:
+        run_backtest(prices, factors, config=BacktestConfig(versions=("neutralized",)))
+    assert "unknown_stock" in str(exc.value)
+    assert "unknown_value" in str(exc.value)
+
+
+def test_warn_reports_required_data_across_entire_batch_once(market):
+    prices, factors, industries, caps = market
+    prices.iloc[4, 0] = np.nan
+    factors["value"].iloc[5, 0] = np.nan
+    factors["value"] = factors["value"].iloc[:, :-1]
+    weights = prices * 0 + 1
+    weights.iloc[4, 0] = 1
+    industries = industries.astype("Int64")
+    industries.iloc[1, 1] = pd.NA
+    caps.iloc[-1, -1] = np.nan
+    weights.iloc[8, 0] = np.nan
+    cfg = BacktestConfig(
+        horizons=(1, 5, 10),
+        versions=("raw", "neutralized"),
+        aggregate_by_industry=True,
+        missing_policy="warn",
+    )
+    with pytest.warns(UserWarning) as caught, pytest.raises(ValueError, match="required data"):
+        run_backtest(
+            prices,
+            factors,
+            industries=industries,
+            market_caps=caps,
+            industry_weights=weights,
+            config=cfg,
+        )
+    assert len(caught) == 1
+    message = str(caught[0].message)
+    for reason, row, col in (
+        ("missing_industry", 1, "b"),
+        ("missing_market_cap", -1, "l"),
+        ("missing_industry_weight", 8, "a"),
+    ):
+        assert f"{reason} on {prices.index[row].date()} [{col}]" in message
+    assert str(prices.index[4].date()) not in message
+    assert str(prices.index[5].date()) not in message
+
+
+@pytest.mark.parametrize("n", [5, 10])
+def test_daily_capacity_uses_joint_mask_on_non_rebalance_and_final_dates(market, n):
+    prices, factors, *_ = market
+    scores = factors["momentum"].iloc[:, : n + 1].copy()
+    scores.iloc[[2, -1], 0] = np.nan
+    prices.iloc[[2, -1], 1] = np.nan
+    cfg = BacktestConfig(n_groups=n, horizons=(5, 20), ic_sampling_frequency="monthly")
+    with pytest.raises(ValueError, match=f"at least {n} assets") as exc:
+        run_backtest(prices, scores, config=cfg)
+    for date in prices.index[[2, -1]]:
+        assert str(exc.value).count(f"{date.date()} has {n - 1}") == 1
+
+
+def test_coverage_rechecked_after_exclusion_and_neutralization(market):
+    prices, factors, industries, caps = market
+    caps.iloc[3, :3] = np.nan
+    caps.iloc[4] = 1
+    with pytest.raises(ValueError, match="at least 10") as exc:
+        run_backtest(
+            prices,
+            factors,
+            industries=industries,
+            market_caps=caps,
+            config=BacktestConfig(
+                versions=("raw", "neutralized"), n_groups=10, missing_policy="exclude"
+            ),
+        )
+    message = str(exc.value)
+    assert f"value/neutralized on {prices.index[3].date()} has 9" in message
+    assert f"momentum/neutralized on {prices.index[4].date()} has 0 (rank_deficient)" in message
+    assert "/raw" not in message
+
+
+def test_exact_deciles_and_unneeded_data_do_not_trigger_warnings(market):
+    prices, factors, industries, caps = market
+    scores = factors["value"]
+    scores.iloc[0, 0] = np.nan
+    prices.iloc[0, 1] = np.nan
+    cfg = BacktestConfig(n_groups=10, min_assets=12, horizon=1, cleaning="standard")
+    case = run_backtest(
+        prices, scores, config=cfg, industries=industries * np.nan, market_caps=caps * np.nan
+    ).case("factor")
+    assert case.quality.n_available.iloc[0] == 10
+    assert pd.isna(case.scores.iloc[0, 0])
+    first = case.portfolio.rebalances.iloc[0]
+    assert first.status == "invested" and first.n_eligible == 10
+    assert all(first[f"n_Q{i}"] == 1 for i in range(1, 11))
+    buys = case.portfolio.fills.query("signal_date == @prices.index[0]")
+    assert set(buys.asset) == set(scores.columns[2:])
+    assert not case.samples.ic_valid.iloc[0]
+
+
+@pytest.mark.parametrize("separate", [True, False])
+def test_industry_portfolio_and_labels_use_supplied_industry_closes(market, separate):
+    stocks, factors, _, _ = market
+    stocks = stocks.iloc[:10]
+    scores = factors["value"].iloc[:10].copy()
+    scores[:] = np.arange(12)
+    names = list("ABCDEF")
+    industries = pd.DataFrame([np.repeat(names, 2)] * len(stocks), stocks.index, stocks.columns)
+    weights = scores * 0 + 1
+    weights.iloc[:, 1::2] = 3
+    industry_px = pd.DataFrame(100.0, stocks.index, names)
+    industry_px.iloc[2:, -1] = 125
+    industry_px.iloc[3, -1] = np.nan
+    scores.iloc[1, -1] = np.nan
+    stocks = stocks.copy()
+    stocks.iloc[2, -1] = np.nan
+    inputs = stocks if separate else pd.concat([stocks, industry_px], axis=1)
+    result = run_backtest(
+        inputs,
+        scores,
+        industries=industries,
+        industry_weights=weights,
+        industry_prices=industry_px.iloc[::-1] if separate else None,
+        config=BacktestConfig(horizon=1, aggregate_by_industry=True, benchmark="universe"),
+    )
+    case = result.case("factor")
+    assert result.labels[1].columns.tolist() == names
+    assert result.labels[1].iloc[0, -1] == pytest.approx(0.25)
+    assert pd.isna(result.labels[1].iloc[1, -1])
+    np.testing.assert_allclose(case.scores.F.iloc[:3], [10.75, 10, 10])
+    assert case.quality.n_available.iloc[3] == 5
+    assert set(case.portfolio.holdings.asset) == set(names)
+    assert case.portfolio.returns.Q1.iloc[0] == pytest.approx(0.125)
+    sale = case.portfolio.fills.query("group=='Q1' and side=='sell' and asset=='F'").iloc[-1]
+    assert sale.price == 125
+    assert sale.price_date == stocks.index[2]
+    assert sale.execution_date == stocks.index[3]
+    assert result.data_quality_summary.previous_close_sales.item() == 2
+    pd.testing.assert_frame_equal(result.inputs["factor"], scores, check_names=False)
+
+
+def test_aggregation_validates_industry_prices_and_counts_industries(market):
+    prices, factors, industries, caps = market
+    cfg = BacktestConfig(aggregate_by_industry=True)
+    kwargs = dict(industries=industries, industry_weights=caps, config=cfg)
+    with pytest.raises(ValueError, match="price columns for industries"):
+        run_backtest(prices, factors, **kwargs)
+    industry_prices = pd.DataFrame(100.0, prices.index, columns=range(3))
+    with pytest.raises(ValueError, match="has 3"):
+        run_backtest(prices, factors, industry_prices=industry_prices, **kwargs)
+
+
+def test_exclusion_only_removes_a_holding_for_the_affected_signal(market):
+    prices, factors, industries, _ = market
+    prices = prices.iloc[:6]
+    scores = factors["value"].iloc[:6].copy()
+    scores[:] = np.arange(12)
+    industries = industries.iloc[:6].astype("Int64")
+    industries.iloc[1, -1] = pd.NA
+    cfg = BacktestConfig(
+        horizon=1, versions=("neutralized",), neutralize_size=False, missing_policy="exclude"
+    )
+    case = run_backtest(prices, scores, industries=industries, config=cfg).case("factor")
+    trades = case.portfolio.fills.query("asset=='l' and group=='Baseline'").head(3)
+    assert trades.side.tolist() == ["buy", "sell", "buy"]
+    assert trades.execution_date.tolist() == prices.index[1:4].tolist()
+    assert case.exclusions.asset.tolist() == ["l"]
+    assert case.quality.n_available.tolist() == [12, 11, 12, 12, 12, 12]

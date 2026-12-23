@@ -1,4 +1,4 @@
-"""Run the saved momentum_5day signals or a self-contained synthetic example."""
+"""Run a synthetic momentum example or load saved signals with --source."""
 
 import argparse
 import os
@@ -7,20 +7,35 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from factor_testing import BacktestConfig, export_results, plot_factor, run_backtest
+from factor_testing import (
+    BacktestConfig,
+    clean_cross_section,
+    export_results,
+    plot_factor,
+    run_backtest,
+)
 
 PROJECT = Path(__file__).resolve().parent
-DEFAULT_SOURCE = PROJECT.parent / "momentum_5day"
 DIRECT = "direct_industry_momentum_lb005_neut_none"
 
 
-def load_momentum_project(
-    root: Path, *, factor_names: list[str] | None = None, all_factors: bool = False
-) -> tuple[pd.DataFrame, dict[str, pd.DataFrame], pd.DataFrame, dict[str, str]]:
-    """Read a trusted local notebook project without executing its notebooks.
+def _trim_warmup(prices, factors):
+    """Drop only leading lookback rows. Leave any later coverage gaps for validation."""
+    starts = [frame.first_valid_index() for frame in factors.values()]
+    if None in starts:
+        raise ValueError("A selected momentum panel has no usable scores")
+    start = max(starts)
+    return prices.loc[start:], {key: frame.loc[start:] for key, frame in factors.items()}
 
-    Only load trusted sources. The original project stores pandas pickle files.
-    """
+
+def load_momentum_project(
+    root: Path,
+    *,
+    factor_names: list[str] | None = None,
+    all_factors: bool = False,
+    include_warmup: bool = False,
+) -> tuple[pd.DataFrame, dict[str, pd.DataFrame], pd.DataFrame, dict[str, str]]:
+    """Read saved panels from a trusted directory. Loading pickle files can execute code."""
     root = Path(root).expanduser().resolve()
     factor_dir = root / "outputs" / "factors"
     paths = sorted(factor_dir.glob("*/factor_manifest.csv"))
@@ -74,24 +89,22 @@ def load_momentum_project(
         frame.index = pd.DatetimeIndex(frame.index).as_unit(prices.index.unit)
         frame.columns = frame.columns.astype(prices.columns.dtype)
         factors[name] = frame
-    # Notebook 03 ends every comparison at the earliest factor endpoint.
+    # End comparisons at the last date covered by every selected factor.
     end = min(pd.Timestamp(x.index.max()) for x in factors.values())
     prices = prices.loc[:end]
     panels = {name: frame.loc[frame.index <= end] for name, frame in factors.items()}
+    if not include_warmup:
+        prices, panels = _trim_warmup(prices, panels)
     return prices, panels, manifest, asset_names
 
 
 def direct_momentum(prices: pd.DataFrame, lookback: int = 5) -> pd.DataFrame:
-    """Recreate the unneutralized direct signal and notebook 02's daily cleaning."""
+    """Construct the direct signal and clean only observed daily scores."""
     if lookback < 1:
         raise ValueError("lookback must be positive")
     prices = prices.sort_index()
     raw = prices / prices.shift(lookback)
-    center, width = raw.median(axis=1), 3 * raw.std(axis=1)
-    clipped = raw.clip(center - width, center + width, axis=0)
-    filled = clipped.T.fillna(center).T
-    std = filled.std(axis=1)
-    return filled.sub(filled.mean(axis=1), axis=0).div(std.mask(std == 0, 1), axis=0)
+    return clean_cross_section(raw).rename_axis(prices.index.name)
 
 
 def synthetic_example():
@@ -106,21 +119,21 @@ def synthetic_example():
         columns=[f"asset_{i:02d}" for i in range(20)],
     )
     factors = {f"synthetic_momentum_{h}d": direct_momentum(prices, h) for h in (5, 10, 30)}
+    prices, factors = _trim_warmup(prices, factors)
     manifest = pd.DataFrame({"lookback_days": [5, 10, 30]}, index=list(factors))
     return prices, factors, manifest.rename_axis("factor_name"), {}
 
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--source", type=Path, default=DEFAULT_SOURCE, help="Trusted momentum_5day folder"
-    )
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--source", type=Path, help="Trusted directory of saved momentum data")
+    source.add_argument("--demo", action="store_true", help="Use synthetic data (default)")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument(
         "--factor", action="append", help="Exact manifest name, repeat for a family"
     )
     selection.add_argument("--all", action="store_true", help="Test the full manifest family")
-    selection.add_argument("--demo", action="store_true", help="Use synthetic data only")
     parser.add_argument(
         "--horizon",
         type=int,
@@ -136,7 +149,7 @@ def main(argv: list[str] | None = None) -> None:
     choices = ("daily", "weekly", "bi-weekly", "monthly")
     parser.add_argument("--ic-frequency", choices=choices, default="daily")
     parser.add_argument("--fmb-frequency", choices=(*choices, "match_ic"), default="match_ic")
-    parser.add_argument("--groups", type=int, default=5)
+    parser.add_argument("--groups", type=int, choices=(5, 10), default=5)
     parser.add_argument("--tie-method", choices=("preserve", "ordinal"), default="preserve")
     parser.add_argument("--buy-cost-bps", type=float, default=0)
     parser.add_argument("--sell-cost-bps", type=float, default=0)
@@ -152,14 +165,16 @@ def main(argv: list[str] | None = None) -> None:
         "--plot", action="store_true", help="Export per-case charts and a primary overview"
     )
     args = parser.parse_args(argv)
-    if args.demo:
+    if args.source is None:
+        if args.factor or args.all:
+            parser.error("--factor and --all require --source")
         prices, factors, manifest, names = synthetic_example()
         label = "demo"
     else:
         prices, factors, manifest, names = load_momentum_project(
             args.source, factor_names=args.factor, all_factors=args.all
         )
-        label = "all_factors" if args.all else "custom" if args.factor else "momentum_5day"
+        label = "all_factors" if args.all else "custom" if args.factor else "momentum"
     output = args.output or PROJECT / "outputs" / label
     config = BacktestConfig(
         horizons=tuple(args.horizon or [10]),

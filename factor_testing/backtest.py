@@ -12,7 +12,7 @@ from .families import FamilyKey, adjust_families
 from .inference import FamaMacBethResult, fama_macbeth
 from .panels import aligned, calculate_rank_ic, forward_returns, panel
 from .portfolios import PortfolioResult, get_rebalance_dates, risk_metrics, simulate_portfolios
-from .preprocessing import prepare_factors
+from .preprocessing import prepare_batch
 from .sampling import ObservationPlan, describe, observation_dates, robustness
 
 CaseKey = tuple[str, str, int]
@@ -80,8 +80,6 @@ def _table(rows, *levels):
 def _models(factors, controls, joint_models):
     """Standalone and controlled fits are per factor. Joint fits are shared."""
     names = [*factors, *controls]
-    if not factors:
-        raise ValueError("Supply at least one factor")
     if any(not isinstance(n, str) or not n.strip() or n == "intercept" for n in names):
         raise ValueError("Use nonempty string names and reserve 'intercept'")
     if len(set(names)) != len(names):
@@ -221,8 +219,7 @@ def _quality(case):
     q["n_unavailable_scores"] = table["n_valid"].eq(0).sum()
     q["n_partial_periods"] = case.portfolio.rebalances["partial_period"].sum()
     ledger = case.portfolio.cash
-    q["sessions_with_pending_orders"] = ledger.loc[ledger.pending_count > 0, "date"].nunique()
-    q["terminal_pending_orders"] = ledger.loc[ledger.date == table.index[-1], "pending_count"].sum()
+    q["previous_close_sales"] = case.portfolio.turnover.previous_close_sales.sum()
     q["terminal_stale_positions"] = ledger.loc[ledger.date == table.index[-1], "stale_count"].sum()
     return q
 
@@ -251,6 +248,7 @@ def _metadata(config, cases, models, primary, custom):
         **{key: _number(value) for key, value in asdict(config).items()},
         two_week_anchor=anchor.date().isoformat(),
         execution_price="close",
+        missing_execution_price={"buy": "skip", "sell": "last_observed_close"},
         sample_start=calendar[0].date().isoformat(),
         sample_end=calendar[-1].date().isoformat(),
         ic_dates=iso(calendar[first.samples.ic_selected]),
@@ -267,24 +265,76 @@ def _metadata(config, cases, models, primary, custom):
     )
 
 
-def _prepare(close, factors, config, industries, market_caps):
-    inputs, prepared = {}, {}
-    for name, frame in factors.items():
-        scores = panel(frame, name)
+def _industry_closes(close, prepared, industry_prices):
+    """Trade supplied industry closes, keeping constituent prices out of the benchmark."""
+    industries = pd.Index(
+        [
+            label
+            for versions in prepared.values()
+            for label in next(iter(versions.values())).scores.columns
+        ]
+    ).unique()
+    if industry_prices is not None:
+        close = panel(industry_prices, "industry_prices", prices=True).reindex(index=close.index)
+    missing = industries.difference(close.columns, sort=False)
+    if len(missing):
+        raise ValueError(f"Missing price columns for industries {missing.tolist()}")
+    return close.loc[:, close.columns.isin(industries)]
+
+
+def _check_coverage(close, prepared, n_groups):
+    """Check every date once per final score panel, before building any horizon."""
+    failures = []
+    quoted = close.notna()
+    for name, versions in prepared.items():
+        for version, item in versions.items():
+            scores = item.scores
+            available = (scores.notna() & quoted[scores.columns]).sum(axis=1)
+            item.quality["n_available"] = available
+            for date, count in available[available < n_groups].items():
+                status = item.quality.at[date, "status"]
+                detail = "" if status == "ok" else f" ({status})"
+                failures.append(f"{name}/{version} on {date.date()} has {int(count)}{detail}")
+    if failures:
+        raise ValueError(
+            f"Each date needs at least {n_groups} assets with a score and a close. "
+            + " | ".join(failures)
+        )
+
+
+def _prepare(close, factors, config, industries, market_caps, industry_weights, industry_prices):
+    if not factors:
+        raise ValueError("Supply at least one factor")
+    inputs = {name: panel(frame, name) for name, frame in factors.items()}
+    missing = {}
+    for name, scores in inputs.items():
         if not scores.index.isin(close.index).all():
             raise ValueError(f"{name} contains dates outside the trading calendar")
-        # Do not impute a score for a security absent from the supplied factor universe.
-        columns = close.columns.intersection(scores.columns, sort=False)
-        if columns.empty:
-            raise ValueError(f"{name} has no dates or assets in common with prices")
-        inputs[name] = scores
-        prepared[name] = prepare_factors(
-            scores.reindex(index=close.index, columns=columns),
-            config,
-            industries=industries,
-            market_caps=market_caps,
-        )
-    return inputs, prepared
+        absent = scores.columns.difference(close.columns, sort=False)
+        if len(absent):
+            missing[name] = absent.tolist()
+    if missing:
+        raise ValueError(f"Factor assets missing from prices by candidate {missing}")
+
+    aligned_scores = {}
+    for name, scores in inputs.items():
+        columns = close.columns[close.columns.isin(scores.columns)]
+        daily = scores.reindex(index=close.index, columns=columns)
+        if config.aggregate_by_industry:
+            # Only priced constituents can contribute to a daily industry signal.
+            daily = daily.where(close[columns].notna())
+        aligned_scores[name] = daily
+    prepared = prepare_batch(
+        aligned_scores,
+        config,
+        industries=industries,
+        market_caps=market_caps,
+        industry_weights=industry_weights,
+    )
+    if config.aggregate_by_industry:
+        close = _industry_closes(close, prepared, industry_prices)
+    _check_coverage(close, prepared, config.n_groups)
+    return inputs, prepared, close
 
 
 def _build_cases(close, prepared, labels, cfg, models, plans, benchmark_prices):
@@ -423,6 +473,8 @@ def run_backtest(
     config: BacktestConfig | None = None,
     industries: pd.DataFrame | None = None,
     market_caps: pd.DataFrame | None = None,
+    industry_weights: pd.DataFrame | None = None,
+    industry_prices: pd.DataFrame | None = None,
     controls: Mapping[str, pd.DataFrame] | None = None,
     joint_models: Mapping[str, Sequence[str]] | None = None,
     primary_models: Sequence[str] | None = None,
@@ -431,9 +483,13 @@ def run_backtest(
 ) -> BacktestResult:
     """Run all requested horizons and versions as one experiment.
 
-    Panels are indexed by observed trading date with assets as columns. Every
-    candidate gets a standalone fit and, if controls are supplied, a controlled
-    fit. Named joint models use the same controls. By default all submitted
+    Panels are indexed by trading date with assets as columns. For industry
+    aggregation, provide daily constituent weights and industry closes either
+    in industry_prices or as extra columns in prices. Controls use the final
+    traded asset IDs.
+
+    Every candidate gets a standalone fit and, if controls are supplied, a
+    controlled fit. Named joint models use the same controls. By default all
     candidate slopes enter the regression family. Select primary_models to
     keep specific models descriptive. family_key maps a Hypothesis to a label.
     """
@@ -441,6 +497,9 @@ def run_backtest(
     close = panel(prices, "prices", prices=True)
     if isinstance(factors, pd.DataFrame):
         factors = {"factor": factors}
+    inputs, prepared, close = _prepare(
+        close, factors, cfg, industries, market_caps, industry_weights, industry_prices
+    )
     controls = controls or {}
     aligned_controls = {key: aligned(x, close, key) for key, x in controls.items()}
     models = list(_models(factors, aligned_controls, joint_models or {}))
@@ -455,7 +514,6 @@ def run_backtest(
             benchmark_prices.to_frame("benchmark"), "benchmark", prices=True
         ).iloc[:, 0]
 
-    inputs, prepared = _prepare(close, factors, cfg, industries, market_caps)
     ic_dates = observation_dates(close.index, cfg.ic_sampling_frequency, cfg.ic_when)
     fmb_dates = (
         ic_dates

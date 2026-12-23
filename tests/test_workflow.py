@@ -71,16 +71,24 @@ def test_exported_tables_can_be_joined_by_name_and_date(data, tmp_path):
             assert set(pd.read_csv(folder / f"{table}.csv").factor_name) == {name}
 
 
-def test_demo_command_creates_summaries_and_plot(tmp_path):
-    main(["--demo", "--summary-only", "--plot", "--output", str(tmp_path)])
+@pytest.mark.parametrize("options", [[], ["--demo"]])
+def test_demo_command_creates_summaries_and_plot(tmp_path, options):
+    main([*options, "--summary-only", "--plot", "--output", str(tmp_path)])
     assert pd.read_csv(tmp_path / "summary" / "rank_ic_summary.csv").family_size.eq(3).all()
     assert (tmp_path / "report.png").read_bytes().startswith(b"\x89PNG")
     assert not (tmp_path / "nav.csv").exists()
 
 
-def test_unusable_factor_is_visible_in_the_planned_family(data):
+@pytest.mark.parametrize("selection", [["--all"], ["--factor", "value"]])
+def test_saved_factor_selection_requires_a_source(selection, capsys):
+    with pytest.raises(SystemExit, match="2"):
+        main(selection)
+    assert "require --source" in capsys.readouterr().err
+
+
+def test_constant_factor_is_visible_in_the_planned_family(data):
     prices, factors = data
-    factors["empty"] = prices * np.nan
+    factors["empty"] = prices * 0.0
     result = run_backtest(prices, factors)
     assert result.rank_ic_summary.family_size.eq(4).all()
     assert result.fama_macbeth_summary.loc[("empty", "raw", 10, "standalone"), "n_obs"] == 0
@@ -91,14 +99,8 @@ def test_unusable_factor_is_visible_in_the_planned_family(data):
 def test_sparse_factor_is_never_silently_forward_filled(data):
     prices, factors = data
     sparse = next(iter(factors.values())).iloc[::7]
-    result = run_backtest(prices, sparse)
-    assert result.rank_ic.dropna().index.isin(sparse.index).all()
-    p = result.portfolios["factor"]
-    for date, row in p.rebalances.query("status == 'invested'").iterrows():
-        assert row.signal_date == prices.index[prices.index.get_loc(date) - 1]
-        assert row.signal_date in sparse.index
-    missing = ~p.rebalances.signal_date.isin(sparse.index)
-    assert missing.any() and p.rebalances.n_eligible[missing].eq(0).all()
+    with pytest.raises(ValueError, match=f"{prices.index[1].date()} has 0"):
+        run_backtest(prices, sparse)
 
 
 def test_malformed_panels_and_schedule_are_rejected(data):
@@ -111,7 +113,7 @@ def test_malformed_panels_and_schedule_are_rejected(data):
         forward_returns(-prices)
     with pytest.raises(ValueError, match="numeric row"):
         forward_returns(prices.reset_index(drop=True))
-    with pytest.raises(ValueError, match="no dates or assets"):
+    with pytest.raises(ValueError, match="missing from prices"):
         run_backtest(prices, prices.rename(columns=lambda s: f"x_{s}"))
     with pytest.raises(ValueError, match="trading sessions"):
         run_backtest(prices, factors, config=BacktestConfig(ic_sampling_frequency=["1999-01-01"]))
@@ -161,7 +163,8 @@ def test_example_selects_five_day_panels_and_respects_the_common_endpoint(data, 
         pd.read_csv(output / "factors" / "x5" / "raw" / "horizon_10" / "holdings.csv").asset_name
     ) == set("abcdef")
     close, panels, _, _ = load_momentum_project(tmp_path, all_factors=True)
-    assert len(close) == len(prices) - 10
+    # Ten lookback sessions at the start and ten unavailable dates at the end.
+    assert close.index.equals(prices.index[10:-10])
     assert all(x.index.equals(close.index) for x in panels.values())
     assert list(load_momentum_project(tmp_path, factor_names=["x10"])[1]) == ["x10"]
     with pytest.raises(ValueError, match="Unknown"):

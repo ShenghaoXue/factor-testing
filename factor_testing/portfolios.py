@@ -43,7 +43,7 @@ def get_rebalance_dates(
 class PortfolioResult:
     """Daily gross and net performance and close-level execution records.
 
-    Holdings are snapshots after target changes and delayed fills, plus a
+    Holdings are snapshots after scheduled execution, plus a
     terminal mark. Between snapshots share quantities remain unchanged.
     retain_audit=False omits holdings, orders and fills for bulk analysis.
     """
@@ -100,7 +100,7 @@ def _groups(row, eligible, config):
     """Bin descending ranks, keeping ties together at their average position."""
     n = len(eligible)
     count = config.n_groups
-    if n < max(config.min_assets, count):
+    if n < count:
         return "insufficient_assets", [eligible[:0]] * count
     ordered = eligible[np.argsort(-row[eligible], kind="stable")]
     values = row[ordered]
@@ -144,7 +144,7 @@ def _daily_results(accounts, index, launch, config, benchmark_prices):
                     "turnover": (bought + sold) / (2 * pre_trade),
                     "costs": fees,
                     "launch": np.arange(len(nav)) == 0,
-                    "deferred": account.deferred[launch:],
+                    "previous_close_sales": account.previous_close_sales[launch:],
                 }
             )
         )
@@ -154,10 +154,8 @@ def _daily_results(accounts, index, launch, config, benchmark_prices):
                     "date": active,
                     "group": account.group,
                     "cash": account.balance[launch:],
-                    "reserved_cash": account.reserved[launch:],
                     "nav": nav,
                     "stale_count": account.stale[launch:],
-                    "pending_count": account.pending[launch:],
                 }
             )
         )
@@ -202,16 +200,16 @@ def simulate_portfolios(
     *,
     benchmark_prices: pd.Series | None = None,
 ) -> PortfolioResult:
-    """Choose targets before checking tradability, then simulate actual close fills."""
+    """Rank on signal-day observations and execute each target once at the scheduled close."""
     index = close.index
     rows = index.get_indexer(schedule)
     if np.any(rows < 0) or np.any(np.diff(rows) <= 0):
         raise ValueError("Rebalances must be unique, increasing observed trading sessions")
     signals = scores.reindex(index=index, columns=close.columns).to_numpy(dtype=float)
     assets = close.columns.to_numpy()
-    # Last-observed marks value holdings only. A missing quote always blocks
-    # trades and never removes an asset from a target based on future data.
-    marks = close.ffill().fillna(0).to_numpy(dtype=float)
+    # Keep last-known marks separate from observed quotes. Only valuation
+    # and optimistic sales may use them, never eligibility, buys or labels.
+    marks = close.ffill().to_numpy(dtype=float)
     quoted = np.isfinite(close.to_numpy(dtype=float))
     labels = [f"Q{i + 1}" for i in range(config.n_groups)]
     if config.benchmark != "external":
@@ -227,20 +225,27 @@ def simulate_portfolios(
     for start, stop in pairwise(np.append(rows, len(index))):
         signal = start - config.execution_lag
         row = signals[signal] if signal >= 0 else np.full(len(assets), np.nan)
-        eligible = np.flatnonzero(np.isfinite(row))
+        priced = quoted[signal] if signal >= 0 else np.zeros(len(assets), dtype=bool)
+        eligible = np.flatnonzero(np.isfinite(row) & priced)
         status, targets = _groups(row, eligible, config)
         if signal < 0:
             status = "no_prior_signal"
         if config.benchmark == "eligible":
             targets.append(eligible)
         elif config.benchmark == "universe":
-            targets.append(np.arange(len(assets)))
+            targets.append(np.flatnonzero(priced))
+        # Missing execution quotes cannot change signal ranks. Drop those
+        # positions within their original group, including existing holdings.
+        targets = [members[quoted[start, members]] for members in targets]
+        if status == "invested" and any(not len(group) for group in targets[: config.n_groups]):
+            status = "empty_group"
         history.append(
             (
                 index[start],
                 index[signal] if signal >= 0 else pd.NaT,
                 index[min(stop, len(index) - 1)],
                 len(eligible),
+                int((~quoted[start, eligible]).sum()),
                 status,
                 stop == len(index),
                 *(len(group) for group in targets),
@@ -260,6 +265,7 @@ def simulate_portfolios(
             "signal_date",
             "holding_end_inclusive",
             "n_eligible",
+            "n_unquoted_at_execution",
             "status",
             "partial_period",
             *(f"n_{label}" for label in labels),

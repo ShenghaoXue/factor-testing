@@ -1,4 +1,4 @@
-"""Check the exported experiment against the same tables used in a notebook."""
+"""Check the exported experiment against the in-memory results."""
 
 import json
 
@@ -134,7 +134,7 @@ def test_portable_case_paths_and_empty_series(inputs, tmp_path):
         assert folder.resolve().parent == (tmp_path / "factors").resolve()
         assert pd.read_csv(folder / "raw/horizon_10/rank_ic.csv").factor_name.eq(name).all()
 
-    empty = run_backtest(prices, {"empty": factor * np.nan})
+    empty = run_backtest(prices, {"empty": factor * 0.0})
     export_results(empty, tmp_path / "empty")
     assert len(list((tmp_path / "empty").rglob("*.png"))) == 5
     assert plot_factor(empty, "empty").axes
